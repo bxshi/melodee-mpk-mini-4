@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Melodee SD-Card Installer | Akai MPK Mini 4</title>
+  <meta name="description" content="Zero-backend browser installer for Akai MPK Mini IV controller support on Melodee OS (MPC Sample). Direct SD card writes with automatic backup and SHA-256 verification.">
+  <meta name="color-scheme" content="dark">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <a href="#main-content" class="skip-link visually-hidden">Skip to installer</a>
+
+  <div class="chassis">
+    <header class="console-header">
+      <div class="brand-block">
+        <div class="hardware-badge" aria-hidden="true">
+          <span class="led-dot led-amber"></span>
+          <span>MPC Sample</span>
+          <span class="sep">/</span>
+          <span>MPK Mini IV</span>
+        </div>
+        <h1 id="main-content" tabindex="-1">Melodee SD-Card Installer</h1>
+        <p class="subtitle">
+          Flash the QuickJS controller host, install the Akai MPK Mini 4 driver, and verify every checksum directly from your browser.
+        </p>
+      </div>
+      <div class="release-readout" aria-label="Latest release metadata">
+        <div class="readout-row">
+          <span class="readout-key">Build</span>
+          <span id="manifest-version" class="readout-val mono">Loading…</span>
+        </div>
+        <div class="readout-row">
+          <span class="readout-key">Binary</span>
+          <span id="manifest-size" class="readout-val mono">—</span>
+        </div>
+        <div class="readout-row">
+          <span class="readout-key">Base OS</span>
+          <span id="manifest-base" class="readout-val mono">—</span>
+        </div>
+      </div>
+    </header>
+
+    <div id="browser-notice" class="notice-banner" role="alert" hidden>
+      <div class="notice-head">
+        <span class="led-dot led-coral" aria-hidden="true"></span>
+        <h2>Chromium browser required for direct SD card writes</h2>
+      </div>
+      <p>
+        Your current browser does not support the File System Access API or gzip stream decompression. Open this page in <strong>Chrome, Edge, Brave, or Arc</strong> to install directly to your SD card, or run the CLI setup tool below:
+      </p>
+      <div class="cli-fallback">
+        <pre role="region" aria-label="CLI installation command" tabindex="0"><code id="cli-command">git clone https://github.com/bxshi/melodee-mpk-mini-4.git
+cd melodee-mpk-mini-4
+python3 tools/mpk4_melodee_setup.py --sd /Volumes/MPC_Sample --usb-host-boot --export-syx</code></pre>
+        <button id="btn-copy-cli" type="button" class="btn btn-secondary btn-sm">Copy command</button>
+      </div>
+    </div>
+
+    <main class="console-grid">
+      <!-- Left column: Sequential installer steps -->
+      <div class="workflow-col">
+        <!-- Step 1 -->
+        <section class="panel" aria-labelledby="step1-heading">
+          <div class="panel-header">
+            <span class="step-num" aria-hidden="true">1</span>
+            <div>
+              <h2 id="step1-heading">Select SD card root folder</h2>
+              <p class="panel-desc">
+                Put your MPC Sample into SD Card Access mode, connect via USB-C, and pick the top-level SD volume (for example, <code>MPC_Sample</code>).
+              </p>
+            </div>
+          </div>
+
+          <div class="action-row">
+            <button id="btn-pick-sd" type="button" class="btn btn-primary">
+              Select SD card folder
+            </button>
+            <button id="btn-rescan-sd" type="button" class="btn btn-secondary" hidden>
+              Rescan card
+            </button>
+          </div>
+
+          <div id="sd-error" class="inline-alert inline-alert-error" role="alert" hidden></div>
+        </section>
+
+        <!-- Step 2 -->
+        <section class="panel" aria-labelledby="step2-heading">
+          <div class="panel-header">
+            <span class="step-num" aria-hidden="true">2</span>
+            <div>
+              <h2 id="step2-heading">Install options</h2>
+              <p class="panel-desc">
+                Existing settings and original Melodee binaries are backed up automatically before writing.
+              </p>
+            </div>
+          </div>
+
+          <fieldset class="options-fieldset">
+            <legend class="visually-hidden">Select components to install on the SD card</legend>
+
+            <div class="option-card">
+              <div class="option-row">
+                <input id="opt-binary" type="checkbox" class="toggle-input" role="switch" checked aria-describedby="opt-binary-desc">
+                <div class="option-body">
+                  <label for="opt-binary" class="option-title">
+                    Install / Update Melodee ARM64 Binary
+                    <code class="path-chip">autorun/melodee/sample-base</code>
+                  </label>
+                  <p id="opt-binary-desc" class="option-desc">
+                    <span id="opt-binary-meta">Downloads the latest ARM64 build (~18 MB compressed),</span> backs up original <code>sample-base</code>, <code>SHA256SUMS</code>, and <code>VERSION</code> to <code>autorun/melodee.orig/</code> once (never overwrites an existing backup), and updates <code>SHA256SUMS</code>.
+                  </p>
+                </div>
+              </div>
+
+              <details id="local-binary-details" class="sub-disclosure">
+                <summary>Use local <code>sample-base</code> file instead</summary>
+                <div class="sub-disclosure-body">
+                  <label for="local-binary-input" class="file-label">Choose a locally compiled ARM64 <code>sample-base</code> binary:</label>
+                  <div class="file-picker-row">
+                    <input id="local-binary-input" type="file" class="file-input">
+                    <button id="btn-clear-local-binary" type="button" class="btn btn-ghost btn-sm" hidden>Clear file</button>
+                  </div>
+                  <p id="local-binary-status" class="file-hint">No local override selected; will stream from GitHub Pages release.</p>
+                </div>
+              </details>
+            </div>
+
+            <div class="option-card">
+              <div class="option-row">
+                <input id="opt-driver" type="checkbox" class="toggle-input" role="switch" checked aria-describedby="opt-driver-desc">
+                <div class="option-body">
+                  <label for="opt-driver" class="option-title">
+                    Install / Update Akai MPK Mini 4 Driver
+                    <code class="path-chip">Melodee/Controllers/akai-mpk-mini-4/</code>
+                  </label>
+                  <p id="opt-driver-desc" class="option-desc">
+                    Installs <code>controller.json</code> and <code>driver.js</code> into the upgrade-safe controller plugin folder.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div class="option-card">
+              <div class="option-row">
+                <input id="opt-settings" type="checkbox" class="toggle-input" role="switch" checked aria-describedby="opt-settings-desc">
+                <div class="option-body">
+                  <label for="opt-settings" class="option-title">
+                    Auto-Configure <code>Melodee/settings</code>
+                  </label>
+                  <p id="opt-settings-desc" class="option-desc">
+                    Backs up to <code>Melodee/settings.bak</code> (first time) and merges <code>midi_port=1</code>, <code>midi_in_channel=0</code>, and <code>pad_midi_in=1</code> while preserving key order and all existing user settings.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div class="option-card">
+              <div class="option-row">
+                <input id="opt-usb-host" type="checkbox" class="toggle-input" role="switch" checked aria-describedby="opt-usb-host-desc">
+                <div class="option-body">
+                  <label for="opt-usb-host" class="option-title">
+                    Enable USB Host on Boot
+                    <code class="path-chip">usb_host_boot=1</code>
+                  </label>
+                  <p id="opt-usb-host-desc" class="option-desc">
+                    Auto-enables USB Host at startup for powered-hub MPK Mini 4 rigs. Toggle <strong>Settings → SYSTEM → USB host = Off</strong> inside Melodee whenever you want SD Card Access again.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <div class="option-card">
+              <div class="option-row">
+                <input id="opt-sysex" type="checkbox" class="toggle-input" role="switch" aria-describedby="opt-sysex-desc">
+                <div class="option-body">
+                  <label for="opt-sysex" class="option-title">
+                    Export Fallback 284-byte SysEx Preset
+                    <code class="path-chip">Melodee/SysEx/mpk4-melodee.syx</code>
+                  </label>
+                  <p id="opt-sysex-desc" class="option-desc">
+                    Generates the verified 284-byte <code>0x64</code> Akai MPK Mini IV preset locally in-browser for manual fallback loading.
+                  </p>
+                </div>
+              </div>
+            </div>
+          </fieldset>
+        </section>
+
+        <!-- Step 3 -->
+        <section class="panel" aria-labelledby="step3-heading">
+          <div class="panel-header">
+            <span class="step-num" aria-hidden="true">3</span>
+            <div>
+              <h2 id="step3-heading">Install &amp; verify</h2>
+              <p class="panel-desc">
+                Downloads are SHA-256 verified before touching the SD card, then every file in <code>SHA256SUMS</code> is read back and re-hashed after writing.
+              </p>
+            </div>
+          </div>
+
+          <div class="action-row">
+            <button id="btn-install" type="button" class="btn btn-amber" disabled>
+              Install &amp; verify to SD card
+            </button>
+          </div>
+
+          <div id="verified-banner" class="status-banner status-banner-verified" role="status" hidden>
+            <span class="led-dot led-mint" aria-hidden="true"></span>
+            <div>
+              <strong id="verified-title">Installed &amp; Verified — Safe to Eject</strong>
+              <p id="verified-detail" class="status-detail"></p>
+            </div>
+          </div>
+
+          <div id="install-error-banner" class="status-banner status-banner-error" role="alert" hidden>
+            <span class="led-dot led-coral" aria-hidden="true"></span>
+            <div>
+              <strong>Installation halted</strong>
+              <p id="install-error-detail" class="status-detail"></p>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Right column: Hardware Telemetry & Live Verification Console -->
+      <aside class="telemetry-col" aria-label="SD card telemetry and verification log">
+        <section class="oled-deck" aria-labelledby="telemetry-heading">
+          <div class="deck-top">
+            <div class="deck-title-group">
+              <span id="status-led" class="led-dot led-idle" aria-hidden="true"></span>
+              <h2 id="telemetry-heading">SD card telemetry</h2>
+            </div>
+            <span id="sd-volume-name" class="volume-pill mono">No card mounted</span>
+          </div>
+
+          <dl class="telemetry-grid">
+            <div class="telemetry-cell">
+              <dt>Melodee VERSION</dt>
+              <dd id="stat-version" class="mono">—</dd>
+            </div>
+            <div class="telemetry-cell">
+              <dt>App</dt>
+              <dd id="stat-app" class="mono">—</dd>
+            </div>
+            <div class="telemetry-cell">
+              <dt>Rollback backup</dt>
+              <dd id="stat-backup" class="mono">—</dd>
+            </div>
+            <div class="telemetry-cell">
+              <dt>MPK Mini 4 driver</dt>
+              <dd id="stat-driver" class="mono">—</dd>
+            </div>
+            <div class="telemetry-cell">
+              <dt>midi_port</dt>
+              <dd id="stat-midi-port" class="mono">—</dd>
+            </div>
+            <div class="telemetry-cell">
+              <dt>usb_host_boot</dt>
+              <dd id="stat-usb-host" class="mono">—</dd>
+            </div>
+          </dl>
+
+          <div class="rollback-bar">
+            <div class="rollback-copy">
+              <span class="rollback-label">Original Melodee rollback</span>
+              <span id="rollback-hint" class="rollback-hint">Available once <code>autorun/melodee.orig/</code> exists.</span>
+            </div>
+            <button id="btn-rollback" type="button" class="btn btn-danger-outline btn-sm" disabled>
+              Restore Original Melodee
+            </button>
+          </div>
+        </section>
+
+        <section class="console-deck" aria-labelledby="log-heading">
+          <div class="deck-top">
+            <h2 id="log-heading">Verification console</h2>
+            <span id="verify-badge" class="verify-badge mono">Idle</span>
+          </div>
+
+          <div class="progress-wrap">
+            <div class="progress-meta">
+              <label for="install-progress" id="progress-label">Waiting for SD card</label>
+              <span id="progress-bytes" class="mono">0.0 / 0.0 MB</span>
+            </div>
+            <progress id="install-progress" value="0" max="100"></progress>
+          </div>
+
+          <div id="install-log" class="log-viewport mono" role="log" aria-live="off" aria-label="Installation activity log" tabindex="0">
+            <div class="log-line log-muted">[ready] Select your Melodee SD card root folder to begin.</div>
+          </div>
+        </section>
+      </aside>
+    </main>
+
+    <!-- Quick Reference Drawer -->
+    <section class="reference-section" aria-labelledby="quick-ref-heading">
+      <h2 id="quick-ref-heading" class="visually-hidden">MPK Mini 4 control map and OLED tips</h2>
+      <details id="quick-ref" class="reference-drawer">
+        <summary>Quick Reference: MPK Mini 4 × Melodee Control Map &amp; OLED Tips</summary>
+        <div class="reference-content">
+          <div class="table-scroll" tabindex="0" role="region" aria-label="MPK Mini 4 control map">
+            <table class="control-table">
+              <caption>Verified Akai MPK Mini IV control mappings in Melodee OS</caption>
+              <thead>
+                <tr>
+                  <th scope="col">MPK Mini IV Control</th>
+                  <th scope="col">Port / Channel</th>
+                  <th scope="col">Action in Melodee OS</th>
+                  <th scope="col">With SHIFT Held</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>25-Key Keybed + Pitch/Mod/Sustain</td>
+                  <td class="mono">MIDI Port Ch 1</td>
+                  <td>Plays active track (zero-latency via MidiIo)</td>
+                  <td>—</td>
+                </tr>
+                <tr>
+                  <td>8 Pads (Bank A / B)</td>
+                  <td class="mono">MIDI Port Ch 10 (36..51)</td>
+                  <td>Triggers pads / kits (RGB LEDs via 0x96 Ch 7)</td>
+                  <td>—</td>
+                </tr>
+                <tr>
+                  <td>8 Endless Encoders (K1..K8)</td>
+                  <td class="mono">Plugin (Abs+0x12) / DAW (Rel) CC 24..31</td>
+                  <td>Page layer: K1..K3, Shift K1..K3 (or up to 6 visible Plugin Edit params), Fader, Track Vol (Mixer via BANK A/B)</td>
+                  <td>Fine adjustment (MPK4 HW ÷4)</td>
+                </tr>
+                <tr>
+                  <td>Push-Encoder (Turn)</td>
+                  <td class="mono">DAW Port CC 14 / 72</td>
+                  <td>Main Wheel (+/- scroll)</td>
+                  <td>Shift + Wheel</td>
+                </tr>
+                <tr>
+                  <td>Push-Encoder (Click)</td>
+                  <td class="mono">DAW Port CC 13</td>
+                  <td>Wheel Push (Confirm / Select)</td>
+                  <td>Back</td>
+                </tr>
+                <tr>
+                  <td>- / +</td>
+                  <td class="mono">DAW Port CC 80 / 81</td>
+                  <td>Melodee - / +</td>
+                  <td>Undo / Redo</td>
+                </tr>
+                <tr>
+                  <td>SHIFT</td>
+                  <td class="mono">DAW Port CC 17</td>
+                  <td>Melodee SHIFT overlay + OLED Shift legend</td>
+                  <td>—</td>
+                </tr>
+                <tr>
+                  <td>BANK A/B</td>
+                  <td class="mono">DAW Port CC 12</td>
+                  <td>Toggle Knobs: PAGE ↔ MIXER</td>
+                  <td>Bank Next</td>
+                </tr>
+                <tr>
+                  <td>PLAY/STOP</td>
+                  <td class="mono">DAW Port CC 76</td>
+                  <td>Play / Stop (double-tap Stop = MIDI Panic)</td>
+                  <td>Play / Continue</td>
+                </tr>
+                <tr>
+                  <td>RECORD / OVERDUB</td>
+                  <td class="mono">DAW Port CC 77 / 78</td>
+                  <td>Seq Record / Sample Record</td>
+                  <td>Quantize / Rec Quantize</td>
+                </tr>
+                <tr>
+                  <td>LOOP / UNDO / TAP TEMPO</td>
+                  <td class="mono">DAW Port CC 74 / 73 / 82</td>
+                  <td>Loop toggle / Undo / Tap Tempo</td>
+                  <td>Global Menu (MPK4) / Redo / Metronome</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="tips-grid">
+            <div class="tip-card">
+              <h3>Powered USB hub required</h3>
+              <p>
+                The MPC Sample USB-C port does not supply VBUS power. Connect the MPK Mini IV through a powered USB hub so both devices stay powered cleanly.
+              </p>
+            </div>
+            <div class="tip-card">
+              <h3>Automatic OLED takeover</h3>
+              <p>
+                On plug-in, Melodee claims the 160×80 color OLED automatically, shows track-tinted Home View knob labels, and switches to a live turn HUD with value bar as you adjust encoders.
+              </p>
+            </div>
+            <div class="tip-card">
+              <h3>Returning to SD Card Access</h3>
+              <p>
+                If <code>usb_host_boot=1</code> is enabled, turn off <strong>Settings → SYSTEM → USB host</strong> in Melodee before plugging the MPC Sample back into your computer for SD updates.
+              </p>
+            </div>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <footer class="console-footer">
+      <p>
+        100% local in-browser processing — files, decompression, and SHA-256 verification never leave your machine. Built for <a href="https://github.com/keremimo/melodee-sample" target="_blank" rel="noopener noreferrer">Melodee</a> by Kerem Kiliç (Ellic Studio).
+      </p>
+      <p>
+        <a href="https://github.com/bxshi/melodee-mpk-mini-4" target="_blank" rel="noopener noreferrer">bxshi/melodee-mpk-mini-4</a>
+      </p>
+    </footer>
+  </div>
+
+  <!-- Polite screen reader status announcer -->
+  <div id="sr-status" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <!-- Rollback confirmation dialog -->
+  <dialog id="rollback-dialog" class="modal-dialog" closedby="any" aria-labelledby="rollback-dialog-title">
+    <h1 id="rollback-dialog-title">Restore original Melodee?</h1>
+    <p>
+      This copies the original <code>sample-base</code>, <code>SHA256SUMS</code>, and <code>VERSION</code> from <code>autorun/melodee.orig/</code> back into <code>autorun/melodee/</code> and verifies every SHA-256 checksum on the SD card.
+    </p>
+    <p class="dialog-note">
+      Your controller plugin in <code>Melodee/Controllers/</code> and user projects are not deleted.
+    </p>
+    <form method="dialog" class="dialog-actions">
+      <button type="submit" value="cancel" class="btn btn-secondary" autofocus>Cancel</button>
+      <button type="submit" value="confirm" class="btn btn-danger">Restore original</button>
+    </form>
+  </dialog>
+
+  <script type="module" src="./installer.js"></script>
+</body>
+</html>

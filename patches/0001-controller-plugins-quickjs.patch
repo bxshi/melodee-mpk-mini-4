@@ -1,42 +1,3 @@
-From c13641f0c5129ce9a983f0526883e79fb12dec59 Mon Sep 17 00:00:00 2001
-From: Dash Shi <baoxu.shi@gmail.com>
-Date: Wed, 23 Dec 2026 19:55:57 -0800
-Subject: [PATCH] Add Melodee/Controllers QuickJS external controller plugin
- host
-
----
- Makefile                                      |    1 +
- src/melodee/controllers/controller_bridge.cpp |  478 ++++++++
- src/melodee/controllers/controller_bridge.h   |   77 ++
- src/melodee/controllers/controller_host.cpp   | 1079 +++++++++++++++++
- src/melodee/controllers/controller_host.h     |  211 ++++
- src/melodee/melodee_app.cpp                   |   16 +-
- src/melodee/melodee_app.h                     |    2 +
- src/melodee/move_screens/common.cpp           |   16 +-
- src/melodee/pages/common.cpp                  |    3 +-
- src/melodee/pages/overlays.cpp                |   70 +-
- src/melodee/pages/page.h                      |    1 +
- src/melodee/plugin/plugin_panel.h             |   16 +-
- src/melodee/shell/bindings.cpp                |   26 +
- src/melodee/shell/bindings.h                  |    4 +
- src/melodee/shell/lights.cpp                  |    1 +
- src/melodee/shell/midi_io.cpp                 |    1 +
- src/melodee/shell/midi_io.h                   |    6 +
- src/melodee/shell/plugin_jobs.cpp             |    9 +-
- src/melodee/shell/settings.h                  |    4 +
- src/melodee/shell/shell.cpp                   |    8 +
- src/melodee/shell/shell.h                     |    6 +
- src/melodee/shell/ui_state.h                  |    7 +
- tests/controllers.cpp                         |  591 +++++++++
- tests/test_controllers.py                     |   78 ++
- 24 files changed, 2695 insertions(+), 16 deletions(-)
- create mode 100644 src/melodee/controllers/controller_bridge.cpp
- create mode 100644 src/melodee/controllers/controller_bridge.h
- create mode 100644 src/melodee/controllers/controller_host.cpp
- create mode 100644 src/melodee/controllers/controller_host.h
- create mode 100644 tests/controllers.cpp
- create mode 100644 tests/test_controllers.py
-
 diff --git a/Makefile b/Makefile
 index 81544f1..602a6c9 100644
 --- a/Makefile
@@ -49,6 +10,131 @@ index 81544f1..602a6c9 100644
  build/obj/melodee/schwung/schwung_pages.o: src/melodee/schwung/host.js
  LDLIBS += -Wl,--export-dynamic-symbol=schwung_move_info
  # A module's fork() (src/melodee/schwung/module_fork.h): Melodee's, which a module's library finds before the C
+diff --git a/docs/CONTROLLERS.md b/docs/CONTROLLERS.md
+new file mode 100644
+index 0000000..f4ff2db
+--- /dev/null
++++ b/docs/CONTROLLERS.md
+@@ -0,0 +1,119 @@
++# External MIDI controller plug-ins
++
++Melodee can load user-installed JavaScript drivers for external USB MIDI
++controllers from the SD card, using the QuickJS runtime already built into the
++binary. A driver claims a controller's DAW or control ports, translates its
++knobs, encoders, wheel and transport buttons into Melodee actions, and sends
++MIDI or SysEx back for displays and LEDs.
++
++## Where Melodee looks
++
++Melodee scans the SD card at:
++
++```text
++<SD>/Melodee/Controllers/<folder>/
++    controller.json
++    driver.js
++```
++
++Folders are read in name order when the card is mounted. Because everything
++lives under `Melodee/`, controller drivers survive Melodee updates untouched.
++Direct USB controllers on the MPC Sample require **Settings > SYSTEM > USB
++host** (`On`) with a powered USB hub; adding `usb_host_boot=1` to
++`Melodee/settings` opts into enabling USB host mode automatically at boot.
++
++## Manifest (`controller.json`)
++
++```json
++{
++  "api_version": 1,
++  "id": "my-controller",
++  "name": "My Controller",
++  "entry": "driver.js",
++  "ports": {
++    "midi":    { "match": ["My Controller", "MIDI"], "fallback_index": 0 },
++    "daw":     { "match": ["My Controller", "DAW"],  "fallback_index": 1 }
++  },
++  "consume_ports": ["daw"],
++  "config": {}
++}
++```
++
++- `api_version`: integer, must be `1`.
++- `id`: unique controller identifier.
++- `name`: human-readable name (defaults to `id`).
++- `entry`: relative script path inside the folder (defaults to `"driver.js"`;
++  paths containing `..` or a leading `/` are rejected).
++- `ports`: maps role names to ALSA port match rules. A rule matches the first
++  non-surface port whose name (or `card + " " + name`) contains all `match`
++  substrings case-insensitively; if none matches and `fallback_index >= 0`, it
++  falls back to the Nth port matching `match[0]`.
++- `consume_ports`: role names whose inbound MIDI packets are routed only to
++  the controller driver and dropped from `MidiIo::receive()`. Leave musical
++  input roles (such as `"midi"`) out of `consume_ports` so notes and pads reach
++  Melodee directly with zero added latency while mirrored control ports never
++  double-trigger notes.
++- `config`: arbitrary JSON object exposed to the script as `host.config`.
++
++## Threading and real-time safety
++
++QuickJS never runs on the audio thread or the real-time MIDI thread:
++
++- The MIDI thread only checks whether an inbound port address is claimed
++  (`consume_ports`), copies watched packets into a bounded queue, and drains
++  outbound MIDI packets, shell actions and header notices produced by scripts.
++- The service thread scans `Melodee/Controllers/`, reconciles hotplugged ports,
++  drains inbound MIDI into `onMidi`, runs interval timers, and pushes state
++  diffs to `onState`. Each driver runs in an isolated QuickJS runtime with an
++  8 MB memory cap; uncaught JS exceptions are logged without crashing Melodee.
++
++## Script API (`host`)
++
++- `host.config`: parsed `config` object from `controller.json`.
++- `host.onConnect(fn)`: called with `{ ports: { <role>: true|false, ... } }`
++  when matching ports attach.
++- `host.onDisconnect(fn)`: called on unplug or shutdown.
++- `host.onMidi(role, fn)`: `role` is a declared port role or `"*"`; calls
++  `fn(bytes, role)` where `bytes` is a `Uint8Array`.
++- `host.onState(fn)`: called whenever Melodee UI state changes with:
++  ```js
++  {
++    trackIndex, trackName, trackColor, pageName, stageName,
++    bpm, playing, recording, shift, padBank, knobMode,
++    knobs: [{ index, label, shortLabel, value, fill, bipolar, active }],
++    touchedKnob, touchedAgeMs,
++    pads: [{ index, active, populated, muted, color }]
++  }
++  ```
++- `host.sendMidi(role, bytes)`: accepts a `Uint8Array` or `Array` of bytes
++  (up to 256 bytes per `MidiPacket`) and queues it to the matched output port
++  for `role`. Returns `true` when queued.
++- `host.action(name, arg)`: queues a shell action:
++  - `"knob_turn"`: `{ index: 0..7, delta: int, fine: bool, layer: "page"|"mixer" }`
++  - `"knob_set"`: `{ index: 0..7, value: 0..127, fine: bool, layer: "page"|"mixer" }`
++  - `"wheel"`: `{ delta: int, shift: bool }`
++  - `"shift"`: `{ held: bool }`
++  - `"press"`: `{ control, down: bool }` where `control` is one of:
++    `wheel_push`, `minus`, `plus`, `play`, `stop`, `play_continue`, `record`,
++    `sample_record`, `overdub`, `loop`, `undo`, `redo`, `quantize`,
++    `rec_quantize`, `capture`, `tap_tempo`, `metronome`, `panic`, `bank_next`,
++    `back`.
++- `host.setInterval(ms, fn)` -> timer id; `host.clearInterval(id)`.
++- `host.notice(text)`: flashes a Melodee header notice.
++- `host.nowMs()`: monotonic milliseconds.
++- `host.log(msg)`: writes a diagnostic line to stderr.
++
++## Knobs and on-screen feedback
++
++- On standard pages, `"page"` layer maps **K1**–**K3** to the page's three
++  cards, **K4**–**K6** to their Shift cards (skipped when a card has no
++  distinct Shift parameter so **K4**–**K6** never duplicate **K1**–**K3**),
++  **K7** to the fader job, and **K8** to selected track volume. On a kit pad's
++  PLAY page (`pad_play_knobs`), all 8 knobs map directly.
++- On the Plugin Edit screen, **K1**–**K6** map to the up to 6 currently
++  visible parameters on the Plugin Edit screen (the active 2x3 window, which
++  updates as you scroll rows/pages), while **K7** stays on the fader job and
++  **K8** controls track volume.
++- Turning any knob from an external controller flashes `[K#] PARAM VALUE` with
++  a fill/bipolar bar in the 320x240 header for 1500 ms
++  (`draw_controller_knob_header`), without altering standalone MPC behaviour.
 diff --git a/src/melodee/controllers/controller_bridge.cpp b/src/melodee/controllers/controller_bridge.cpp
 new file mode 100644
 index 0000000..1359eee
@@ -2416,14 +2502,14 @@ index caf7bd6..8007fd6 100644
      uint8_t record_row = 0;
 diff --git a/tests/controllers.cpp b/tests/controllers.cpp
 new file mode 100644
-index 0000000..aa43627
+index 0000000..7cce95f
 --- /dev/null
 +++ b/tests/controllers.cpp
-@@ -0,0 +1,591 @@
+@@ -0,0 +1,526 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
-+// Host unit tests + real Akai MPK Mini IV driver.js E2E test for
-+// src/melodee/controllers/controller_host.{h,cpp} (QuickJS 2025-04-26).
++// Host unit tests for src/melodee/controllers/controller_host.{h,cpp} (QuickJS 2025-04-26),
++// Settings::usb_host_boot persistence, UiState trivial-copyability, and PluginPanel 6-knob window lookup.
 +#include "melodee/controllers/controller_host.h"
 +#include "melodee/plugin/plugin_panel.h"
 +#include "melodee/shell/settings.h"
@@ -2491,25 +2577,12 @@ index 0000000..aa43627
 +    return out;
 +}
 +
-+bool has_sysex_cmd(const std::vector<OutboundMidi>& pkts, const std::string& addr, uint8_t cmd) {
-+    for (const auto& m : pkts) {
-+        if (!addr.empty() && m.address != addr) continue;
-+        if (m.packet.size >= 6 && m.packet.bytes[0] == 0xF0 && m.packet.bytes[1] == 0x47 &&
-+            m.packet.bytes[3] == 0x5D && m.packet.bytes[4] == cmd &&
-+            m.packet.bytes[m.packet.size - 1] == 0xF7) {
-+            return true;
-+        }
-+    }
-+    return false;
-+}
-+
 +// ---------------------------------------------------------------------------
 +// Suite 1: Core ControllerHost unit tests
 +// ---------------------------------------------------------------------------
 +void test_core_host(const std::filesystem::path& tmp_dir) {
 +    const auto root = tmp_dir / "controllers_core";
 +
-+    // Valid plugin
 +    write_text(root / "mock-ctrl" / "controller.json", R"({
 +      "api_version": 1,
 +      "id": "mock-ctrl",
@@ -2548,7 +2621,6 @@ index 0000000..aa43627
 +          host.action("shift", { held: bytes[2] >= 64 });
 +        } else if (bytes.length === 3 && bytes[0] === 0xB0 && bytes[1] === 99) {
 +          host.notice("MOCK NOTICE");
-+          // Test >256-byte rejection
 +          const huge = new Uint8Array(260);
 +          const ok = host.sendMidi("daw", huge);
 +          host.log("huge_ok=" + ok + " role=" + role + " now=" + host.nowMs());
@@ -2618,9 +2690,9 @@ index 0000000..aa43627
 +          "onConnect emitted Inquiry SysEx on daw port");
 +    check(wakes >= 1, "wake callback invoked on outbound sendMidi");
 +
-+    // Verify Cable 0 note passes through (on_midi returns false) AND wildcard listener observes it
++    // Verify non-consumed port passes through AND wildcard listener observes it
 +    check(!host.on_midi("hw:1,0,0", make_packet({0x90, 60, 100})), "midi port returns false (passes to MidiIo)");
-+    // Verify Cable 1 & Cable 2 return true (dropped from MidiIo -> eliminates double trigger!)
++    // Verify consumed ports return true (dropped from MidiIo)
 +    check(host.on_midi("hw:1,0,1", make_packet({0xB0, 24, 127})), "daw CC 24 claimed");
 +    check(host.on_midi("hw:1,0,2", make_packet({0xB0, 25, 64})), "plugin CC 25 claimed");
 +    check(host.on_midi("hw:1,0,1", make_packet({0xB0, 14, 1})), "daw wheel CC claimed");
@@ -2658,7 +2730,6 @@ index 0000000..aa43627
 +    auto notices = drain_notices(host);
 +    check(notices.size() == 1 && notices[0] == "MOCK NOTICE", "host.notice queued");
 +
-+    // Verify >256-byte rejection & exception isolation & wildcard observation & initial state push
 +    auto has_log = [&](const std::string& sub) {
 +        return std::any_of(logs.begin(), logs.end(), [&](const std::string& l) { return l.find(sub) != std::string::npos; });
 +    };
@@ -2674,7 +2745,7 @@ index 0000000..aa43627
 +    host.tick(1400, &st);
 +    check(logs.size() == logs_before, "unchanged state did not spam onState");
 +
-+    // Timers: setInterval(500) created at 1000ms -> fires at 1500ms, 2000ms, then cleared!
++    // Timers: setInterval(500) created at 1000ms -> fires at 1500ms, 2000ms, then cleared
 +    host.tick(1500, &st);
 +    auto t1 = drain_outbound(host);
 +    check(t1.size() == 1 && t1[0].address == "hw:1,0,2" && t1[0].packet.bytes[2] == 1, "timer fired #1 at 1500ms");
@@ -2697,9 +2768,119 @@ index 0000000..aa43627
 +}
 +
 +// ---------------------------------------------------------------------------
-+// Suite 2: Real Akai MPK Mini IV driver.js End-to-End Test in QuickJS
++// Suite 2: Generic multi-port control surface end-to-end fixture
 +// ---------------------------------------------------------------------------
-+void test_real_mpk4_driver(const std::string& controllers_dir) {
++void test_generic_control_surface(const std::filesystem::path& tmp_dir) {
++    const auto root = tmp_dir / "controllers_generic";
++
++    write_text(root / "generic-control-surface" / "controller.json", R"({
++      "api_version": 1,
++      "id": "generic-control-surface",
++      "name": "Generic Control Surface",
++      "entry": "driver.js",
++      "ports": {
++        "midi":    { "match": ["Generic Surface", "MIDI Port"],    "fallback_index": 0 },
++        "daw":     { "match": ["Generic Surface", "DAW Port"],     "fallback_index": 1 },
++        "control": { "match": ["Generic Surface", "Control Port"], "fallback_index": 2 }
++      },
++      "consume_ports": ["daw", "control"],
++      "config": {
++        "heartbeatMs": 1000,
++        "knobBaseCc": 24,
++        "wheelCc": 14,
++        "clickCc": 13,
++        "shiftCc": 17,
++        "layerCc": 12,
++        "playCc": 76,
++        "recordCc": 77,
++        "sampleRecCc": 78,
++        "tapCc": 82
++      }
++    })");
++
++    write_text(root / "generic-control-surface" / "driver.js", R"(
++      "use strict";
++      const cfg = host.config;
++      let shiftHeld = false;
++      let layer = "page";
++      let hbTimer = 0;
++
++      function pulse(control) {
++        host.action("press", { control: control, down: true });
++        host.action("press", { control: control, down: false });
++      }
++
++      host.onConnect(function(info) {
++        // Universal Device Inquiry + display claim SysEx (<= 256 bytes)
++        host.sendMidi("control", [0xF0, 0x7E, 0x7F, 0x06, 0x01, 0xF7]);
++        if (info.ports.control) {
++          host.sendMidi("control", [0xF0, 0x7D, 0x01, 0x01, 0xF7]);
++        }
++        hbTimer = host.setInterval(cfg.heartbeatMs, function() {
++          host.sendMidi("control", [0xF0, 0x7D, 0x02, 0x01, 0xF7]);
++        });
++      });
++
++      host.onMidi("daw", function(bytes) {
++        if (bytes.length < 3 || (bytes[0] & 0xF0) !== 0xB0) return;
++        const cc = bytes[1], val = bytes[2];
++        const down = val >= 64;
++        if (cc >= cfg.knobBaseCc && cc < cfg.knobBaseCc + 8) {
++          const delta = val < 64 ? val : val - 128;
++          if (delta !== 0) host.action("knob_turn", { index: cc - cfg.knobBaseCc, delta: delta, fine: false, layer: layer });
++        } else if (cc === cfg.wheelCc) {
++          const delta = val < 64 ? val : val - 128;
++          if (delta !== 0) host.action("wheel", { delta: delta, shift: shiftHeld });
++        } else if (cc === cfg.clickCc) {
++          host.action("press", { control: shiftHeld ? "back" : "wheel_push", down: down });
++        } else if (cc === cfg.shiftCc) {
++          shiftHeld = down;
++          host.action("shift", { held: shiftHeld });
++        } else if (cc === cfg.layerCc && down) {
++          layer = layer === "page" ? "mixer" : "page";
++          host.notice(layer === "mixer" ? "KNOBS: MIXER" : "KNOBS: PAGE");
++        } else if (cc === cfg.playCc && down) {
++          pulse(shiftHeld ? "play_continue" : "play");
++        } else if (cc === cfg.recordCc && down) {
++          pulse(shiftHeld ? "quantize" : "record");
++        } else if (cc === cfg.sampleRecCc && down) {
++          pulse(shiftHeld ? "rec_quantize" : "sample_record");
++        } else if (cc === cfg.tapCc) {
++          if (shiftHeld) {
++            if (down) pulse("metronome");
++          } else {
++            host.action("press", { control: "tap_tempo", down: down });
++          }
++        }
++      });
++
++      host.onMidi("control", function(bytes) {
++        if (bytes.length === 3 && (bytes[0] & 0xF0) === 0xB0 &&
++            bytes[1] >= cfg.knobBaseCc && bytes[1] < cfg.knobBaseCc + 8) {
++          host.action("knob_set", { index: bytes[1] - cfg.knobBaseCc, value: bytes[2], fine: false, layer: layer });
++        }
++      });
++
++      host.onState(function(st) {
++        // Emit bounded SysEx display update + pad LED feedback
++        const payload = new Uint8Array(208);
++        payload[0] = 0xF0;
++        payload[1] = 0x7D;
++        payload[2] = 0x10;
++        payload[3] = st.trackIndex & 0x7F;
++        payload[207] = 0xF7;
++        host.sendMidi("control", payload);
++        if (st.pads.length > 0 && st.pads[0].populated) {
++          host.sendMidi("midi", [0x90, 36, st.pads[0].active ? 127 : 40]);
++        }
++      });
++
++      host.onDisconnect(function() {
++        if (hbTimer) host.clearInterval(hbTimer);
++        host.sendMidi("control", [0xF0, 0x7D, 0x01, 0x00, 0xF7]);
++      });
++    )");
++
 +    ControllerHost host;
 +    std::vector<std::string> errors;
 +    host.set_log_sink([&](const std::string& id, const std::string& msg) {
@@ -2707,254 +2888,96 @@ index 0000000..aa43627
 +            errors.push_back(id + ":" + msg);
 +        }
 +    });
-+    host.set_controllers_dir(controllers_dir);
++    host.set_controllers_dir(root.string());
 +
-+    bool found_mpk4 = false;
-+    for (const auto& m : host.manifests()) {
-+        if (m.id == "akai-mpk-mini-4") found_mpk4 = true;
-+    }
-+    check(found_mpk4, "E2E: discovered real akai-mpk-mini-4 manifest");
-+    if (!found_mpk4) return;
-+
-+    // Realistic ALSA port topology (HardwareMidi format: "MPK mini IV / MPK mini IV <Role> Port")
-+    std::vector<PortInfo> mpk4_ports = {
-+        {"hw:0,0,0", "AC50", "Control Surface", "SerialMIDI", true, true, true},
-+        {"hw:2,0,0", "MPK mini IV", "MPK mini IV / MPK mini IV MIDI Port", "USB-Audio", true, true, false},
-+        {"hw:2,0,1", "MPK mini IV", "MPK mini IV / MPK mini IV DAW Port", "USB-Audio", true, true, false},
-+        {"hw:2,0,2", "MPK mini IV", "MPK mini IV / MPK mini IV Plugin Port", "USB-Audio", true, true, false},
-+        {"hw:2,0,3", "MPK mini IV", "MPK mini IV / MPK mini IV Software Control Port", "USB-Audio", true, true, false},
-+        {"hw:2,0,4", "MPK mini IV", "MPK mini IV / MPK mini IV Din Port", "USB-Audio", false, true, false},
++    std::vector<PortInfo> ports = {
++        {"hw:0,0,0", "Internal", "Control Surface", "SerialMIDI", true, true, true},
++        {"hw:2,0,0", "Generic Surface", "Generic Surface / Generic Surface MIDI Port", "USB-Audio", true, true, false},
++        {"hw:2,0,1", "Generic Surface", "Generic Surface / Generic Surface DAW Port", "USB-Audio", true, true, false},
++        {"hw:2,0,2", "Generic Surface", "Generic Surface / Generic Surface Control Port", "USB-Audio", true, true, false},
 +    };
++    host.update_ports(ports, 1000);
++    check(host.active_count() == 1, "generic-control-surface attached");
++    check(!host.claims_input("hw:2,0,0"), "MIDI port passes straight to MidiIo");
++    check(host.claims_input("hw:2,0,1"), "DAW port claimed");
++    check(host.claims_input("hw:2,0,2"), "Control port claimed");
 +
-+    host.update_ports(mpk4_ports, 1000);
-+    check(host.active_count() == 1, "E2E: akai-mpk-mini-4 attached to MPK Mini IV ports");
-+    check(!host.claims_input("hw:2,0,0"), "E2E: Cable 0 MIDI Port passes directly to MidiIo");
-+    check(host.claims_input("hw:2,0,1"), "E2E: Cable 1 DAW Port claimed");
-+    check(host.claims_input("hw:2,0,2"), "E2E: Cable 2 Plugin Port claimed (eliminates double-triggers!)");
-+    check(host.claims_input("hw:2,0,3"), "E2E: Cable 3 Software Control Port claimed");
++    auto init_out = drain_outbound(host);
++    check(init_out.size() == 2, "onConnect sent Inquiry and claim SysEx");
++    for (const auto& m : init_out) check(m.packet.size > 0 && m.packet.size <= 256, "connect packet <= 256 bytes");
 +
-+    auto all_out = drain_outbound(host);
-+    auto check_packet_sizes = [&](const std::vector<OutboundMidi>& pkts, const char* phase) {
-+        for (const auto& m : pkts) {
-+            check(m.packet.size > 0 && m.packet.size <= 256,
-+                  std::string("E2E [") + phase + "]: outbound packet size <= 256 (" + std::to_string(m.packet.size) + ")");
-+        }
-+    };
-+    check_packet_sizes(all_out, "connect");
-+
-+    // Verify connect sequence: Inquiry on sw_control, 0x62 Slot 2 (PLUGIN) select, 0x1C OLED claim on plugin
-+    bool sent_inquiry = false;
-+    bool sent_slot_plugin = false;
-+    bool sent_oled_claim_plugin = false;
-+    for (const auto& m : all_out) {
-+        if (m.address == "hw:2,0,3" && m.packet.size == 6 &&
-+            m.packet.bytes[0] == 0xF0 && m.packet.bytes[1] == 0x7E && m.packet.bytes[3] == 0x06 && m.packet.bytes[4] == 0x01) {
-+            sent_inquiry = true;
-+        }
-+        if (m.packet.size == 9 && m.packet.bytes[0] == 0xF0 && m.packet.bytes[1] == 0x47 &&
-+            m.packet.bytes[3] == 0x5D && m.packet.bytes[4] == 0x62 && m.packet.bytes[7] == 0x02) {
-+            sent_slot_plugin = true;
-+        }
-+        if (m.address == "hw:2,0,2" && m.packet.size == 25 && m.packet.bytes[4] == 0x1C && m.packet.bytes[7] == 0x01) {
-+            sent_oled_claim_plugin = true;
-+        }
-+    }
-+    check(sent_inquiry, "E2E: sent Universal Device Inquiry on Software Control Port");
-+    check(sent_slot_plugin, "E2E: sent 0x62 Slot 2 (PLUGIN) auto-select");
-+    check(sent_oled_claim_plugin, "E2E: sent 0x1C OLED claim (ownerType=0x01) on Plugin Port");
-+
-+    // Feed real FW v1.43 35-byte Inquiry reply on sw_control + 0x19 ping on plugin
-+    MidiPacket inquiry_reply = make_packet({
-+        0xF0, 0x7E, 0x7F, 0x06, 0x02, 0x47, 0x5D, 0x00, 0x19, 0x00, 0x01, 0x04, 0x03,
-+        0x00, 0x00, 0x00, 0x00, 0x00,
-+        0x45, 0x38, 0x32, 0x35, 0x31, 0x32, 0x32, 0x36, 0x37, 0x39, 0x34, 0x39, 0x36, 0x32, 0x35, 0x00, 0xF7
-+    });
-+    check(host.on_midi("hw:2,0,3", inquiry_reply), "E2E: Inquiry reply on sw_control consumed");
-+    check(host.on_midi("hw:2,0,2", make_packet({0xF0, 0x47, 0x00, 0x5D, 0x19, 0x00, 0x00, 0xF7})),
-+          "E2E: 0x19 heartbeat ping consumed on Plugin Port");
-+
-+    // Push realistic Melodee state (3-line Home View + 0x12 knob seeds + Pad LEDs + Tempo Sync)
 +    HostState st;
-+    st.track_index = 0;
-+    st.track_name = "Kit";
-+    st.track_color = 0xFF7A5C;
++    st.track_index = 1;
++    st.track_name = "Synth";
++    st.track_color = 0x46D9B0;
 +    st.page_name = "STAGE";
 +    st.stage_name = "Filter";
 +    st.bpm = 128.0;
 +    st.playing = true;
-+    st.recording = false;
-+    st.shift = false;
-+    st.pad_bank = 0;
-+    st.knob_mode = "cards";
 +    st.knobs[0] = {0, "CUTOFF", "CUT", "72%", 0.72f, false, true};
-+    st.knobs[1] = {1, "RESONANCE", "RES", "42%", 0.42f, false, true};
-+    st.knobs[2] = {2, "DRIVE", "DRV", "15%", 0.15f, false, true};
-+    st.knobs[3] = {3, "ATTACK", "ATK", "12ms", 0.12f, false, true};
-+    st.knobs[4] = {4, "DECAY", "DEC", "55%", 0.55f, false, true};
-+    st.knobs[5] = {5, "RELEASE", "REL", "30%", 0.30f, false, true};
-+    st.knobs[6] = {6, "FADER", "FDR", "0dB", 0.50f, true, true};
-+    st.knobs[7] = {7, "TRACK VOL", "VOL", "80%", 0.80f, false, true};
-+    for (int i = 0; i < 16; ++i) {
-+        st.pads[size_t(i)] = {i, i == 0, i < 8, i == 3, i < 8 ? 0xFF7A5Cu : 0u};
-+    }
-+
++    st.pads[0] = {0, true, true, false, 0x46D9B0};
 +    host.tick(1100, &st);
++
 +    auto state_out = drain_outbound(host);
-+    check_packet_sizes(state_out, "state");
-+    check(has_sysex_cmd(state_out, "hw:2,0,2", 0x19), "E2E: replied to 0x19 heartbeat ping on Plugin Port");
-+    check(has_sysex_cmd(state_out, "hw:2,0,2", 0x14), "E2E: sent 0x14 OLED line format on Plugin Port");
-+    check(has_sysex_cmd(state_out, "hw:2,0,2", 0x10), "E2E: sent 0x10 OLED line text on Plugin Port");
-+    check(has_sysex_cmd(state_out, "hw:2,0,2", 0x12), "E2E: emitted 0x12 knob accumulator seeds on Plugin Port");
-+    check(has_sysex_cmd(state_out, "", 0x6C), "E2E: sent 0x6C tempo sync");
-+    check(!has_sysex_cmd(state_out, "hw:2,0,2", 0x71), "E2E: deferred 0x71 blit after Home View enter (>=60ms)");
++    check(state_out.size() == 2 && state_out[0].packet.size == 208 && state_out[1].address == "hw:2,0,0",
++          "onState emitted 208-byte SysEx display update and pad LED feedback");
 +
-+    // Verify exclusively 3-line 24px layouts (0x02 or 0x03) — never 5-line 0x00
-+    bool only_3line = true;
-+    for (const auto& m : state_out) {
-+        if (m.packet.size >= 8 && m.packet.bytes[0] == 0xF0 && m.packet.bytes[1] == 0x47 &&
-+            m.packet.bytes[3] == 0x5D && (m.packet.bytes[4] == 0x14 || m.packet.bytes[4] == 0x10)) {
-+            uint8_t layout = m.packet.bytes[7];
-+            if (layout != 0x02 && layout != 0x03) only_3line = false;
-+        }
-+    }
-+    check(only_3line, "E2E: Home View uses exclusively 3-line 24px layouts (0x02/0x03)");
-+
-+    bool sent_pad_led = false;
-+    for (const auto& m : state_out) {
-+        if (m.address == "hw:2,0,0" && m.packet.size == 3 && m.packet.bytes[0] == 0x96 &&
-+            m.packet.bytes[1] >= 36 && m.packet.bytes[1] <= 51) {
-+            sent_pad_led = true;
-+            break;
-+        }
-+    }
-+    check(sent_pad_led, "E2E: sent Ch 7 (0x96) pad RGB LEDs on MIDI port");
-+
-+    // Advance >= 65ms so deferred Home View 8px strip 0x71 flushes cleanly
-+    host.tick(1165, &st);
-+    auto strip_out = drain_outbound(host);
-+    check_packet_sizes(strip_out, "home_strip");
-+    check(has_sysex_cmd(strip_out, "hw:2,0,2", 0x71), "E2E: deferred Home View 0x71 bottom strip flushed after >=60ms");
-+
-+    // Feed DAW controls: relative K2 (+3), Push-Encoder turn (-1 on CC 14), Click (CC 13), Bank A/B (CC 12), Record (CC 77)
-+    host.on_midi("hw:2,0,1", make_packet({0xB0, 25, 3}));   // K2 relative +3 (enters Knob HUD!)
++    // Relative encoder, wheel, momentary click, layer toggle, and pulse transport + Shift combos
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 25, 3}));   // K2 relative +3
 +    host.on_midi("hw:2,0,1", make_packet({0xB0, 14, 127})); // Wheel -1
-+    host.on_midi("hw:2,0,1", make_packet({0xB0, 13, 127})); // Push down
-+    host.on_midi("hw:2,0,1", make_packet({0xB0, 13, 0}));   // Push up
-+    host.on_midi("hw:2,0,1", make_packet({0xB0, 12, 127})); // Bank A/B -> toggles Page <-> Mixer + notice
-+    host.on_midi("hw:2,0,1", make_packet({0xB0, 77, 127})); // Record down
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 13, 127})); // Click down
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 13, 0}));   // Click up
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 12, 127})); // Toggle layer -> notice
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 77, 127})); // Record pulse
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 78, 127})); // Sample record pulse
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 17, 127})); // SHIFT held
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 77, 127})); // SHIFT + Record -> quantize
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 78, 127})); // SHIFT + Sample rec -> rec_quantize
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 82, 127})); // SHIFT + Tap -> metronome
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 76, 127})); // SHIFT + Play -> play_continue
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 17, 0}));   // SHIFT released
++    host.on_midi("hw:2,0,2", make_packet({0xB0, 24, 90}));  // Absolute K1 on control port
 +    host.tick(1200, &st);
 +
-+    auto mpk_acts = drain_actions(host);
-+    bool got_knob_turn = false, got_wheel = false, got_push = false, got_rec = false;
-+    for (const auto& a : mpk_acts) {
-+        if (a.kind == Action::Kind::KnobTurn && a.index == 1 && a.delta == 3) got_knob_turn = true;
-+        if (a.kind == Action::Kind::Wheel && a.delta == -1) got_wheel = true;
-+        if (a.kind == Action::Kind::Press && a.control == "wheel_push" && a.down) got_push = true;
-+        if (a.kind == Action::Kind::Press && a.control == "record" && a.down) got_rec = true;
-+    }
-+    check(got_knob_turn, "E2E: DAW relative CC 25 -> knob_turn(index=1, delta=+3)");
-+    check(got_wheel, "E2E: DAW CC 14 (127) -> wheel(delta=-1)");
-+    check(got_push, "E2E: DAW CC 13 -> press(wheel_push)");
-+    check(got_rec, "E2E: DAW CC 77 -> press(record)");
++    auto acts = drain_actions(host);
++    auto has_press = [&](const std::string& ctl, bool down) {
++        return std::any_of(acts.begin(), acts.end(), [&](const Action& a) {
++            return a.kind == Action::Kind::Press && a.control == ctl && a.down == down;
++        });
++    };
++    check(std::any_of(acts.begin(), acts.end(), [](const Action& a) {
++        return a.kind == Action::Kind::KnobTurn && a.index == 1 && a.delta == 3 && a.layer == "page";
++    }), "relative encoder emitted knob_turn");
++    check(std::any_of(acts.begin(), acts.end(), [](const Action& a) {
++        return a.kind == Action::Kind::KnobSet && a.index == 0 && a.value == 90 && a.layer == "mixer";
++    }), "absolute encoder emitted knob_set on active mixer layer");
++    check(std::any_of(acts.begin(), acts.end(), [](const Action& a) {
++        return a.kind == Action::Kind::Wheel && a.delta == -1;
++    }), "wheel emitted delta -1");
++    check(has_press("wheel_push", true) && has_press("wheel_push", false), "momentary wheel_push down/up");
++    check(has_press("record", true) && has_press("record", false), "pulse record down+up");
++    check(has_press("sample_record", true) && has_press("sample_record", false), "pulse sample_record down+up");
++    check(has_press("quantize", true) && has_press("rec_quantize", true), "shifted quantize & rec_quantize");
++    check(has_press("metronome", true) && has_press("play_continue", true), "shifted metronome & play_continue");
 +
-+    auto mpk_notices = drain_notices(host);
-+    check(!mpk_notices.empty(), "E2E: BANK A/B toggled layer and flashed notice");
++    auto notices = drain_notices(host);
++    check(notices.size() == 1 && notices[0] == "KNOBS: MIXER", "layer toggle emitted notice");
 +
-+    // Verify CC 78 (unshifted) -> sample_record, and SHIFT + CC 77/78/82/76 -> quantize/rec_quantize/metronome/play_continue
-+    host.on_midi("hw:2,0,1", make_packet({0xB0, 78, 127})); // Overdub button -> sample_record
-+    host.on_midi("hw:2,0,1", make_packet({0xB0, 17, 127})); // SHIFT held
-+    host.on_midi("hw:2,0,1", make_packet({0xB0, 77, 127})); // SHIFT + Record -> quantize (NOT record!)
-+    host.on_midi("hw:2,0,1", make_packet({0xB0, 78, 127})); // SHIFT + Overdub -> rec_quantize
-+    host.on_midi("hw:2,0,1", make_packet({0xB0, 82, 127})); // SHIFT + Tap Tempo -> metronome
-+    host.on_midi("hw:2,0,1", make_packet({0xB0, 82, 0}));   // Tap Tempo release
-+    host.on_midi("hw:2,0,1", make_packet({0xB0, 76, 127})); // SHIFT + Play/Stop -> play_continue
-+    host.on_midi("hw:2,0,1", make_packet({0xB0, 17, 0}));   // SHIFT released
-+    host.tick(1250, &st);
++    // Heartbeat timer at 2000ms
++    host.tick(2000, &st);
++    auto hb = drain_outbound(host);
++    check(hb.size() == 1 && hb[0].packet.size == 5 && hb[0].packet.bytes[2] == 0x02, "heartbeat timer fired");
 +
-+    auto shift_acts = drain_actions(host);
-+    bool got_sample_rec = false, got_quantize = false, got_bad_rec = false;
-+    bool got_rec_quant = false, got_metro = false, got_play_cont = false;
-+    for (const auto& a : shift_acts) {
-+        if (a.kind != Action::Kind::Press || !a.down) continue;
-+        if (a.control == "sample_record") got_sample_rec = true;
-+        if (a.control == "quantize") got_quantize = true;
-+        if (a.control == "record") got_bad_rec = true;
-+        if (a.control == "rec_quantize") got_rec_quant = true;
-+        if (a.control == "metronome") got_metro = true;
-+        if (a.control == "play_continue") got_play_cont = true;
-+    }
-+    check(got_sample_rec, "E2E: CC 78 (unshifted) -> press(sample_record)");
-+    check(got_quantize && !got_bad_rec, "E2E: SHIFT + CC 77 -> press(quantize) and NOT record");
-+    check(got_rec_quant, "E2E: SHIFT + CC 78 -> press(rec_quantize)");
-+    check(got_metro, "E2E: SHIFT + CC 82 -> press(metronome)");
-+    check(got_play_cont, "E2E: SHIFT + CC 76 -> press(play_continue)");
-+    (void)drain_outbound(host);
-+
-+    // Wait for any earlier HUD to expire cleanly back to Home View, then trigger fresh HUD enter via touched_knob
-+    host.tick(3000, &st);
-+    host.tick(3070, &st);
-+    (void)drain_outbound(host);
-+
-+    // Verify 0x71 tiled Active Encoder Turn HUD packets (deferred >=60ms after HUD enter, all <= 256 bytes!)
-+    st.touched_knob = 1;
-+    st.touched_age_ms = 20;
-+    st.knobs[1].value = "48%";
-+    st.knobs[1].fill = 0.48f;
-+    host.tick(3100, &st);
-+    auto hud_enter_out = drain_outbound(host);
-+    check_packet_sizes(hud_enter_out, "hud_enter");
-+    check(!has_sysex_cmd(hud_enter_out, "hw:2,0,2", 0x71), "E2E: deferred 0x71 on HUD enter (>=60ms)");
-+
-+    host.tick(3170, &st);
-+    auto hud_out = drain_outbound(host);
-+    check_packet_sizes(hud_out, "hud");
-+    check(has_sysex_cmd(hud_out, "hw:2,0,2", 0x71), "E2E: emitted tiled 0x71 RGB565 OLED HUD packets (<=256B) after >=60ms");
-+
-+    // Dynamic 0x2D switch to Slot 1 (DAW) -> OLED switches to DAW Port (ownerType=0x02), then back to Slot 2 (PLUGIN) -> 0x12 seeds!
-+    host.on_midi("hw:2,0,1", make_packet({0xF0, 0x47, 0x00, 0x5D, 0x2D, 0x00, 0x01, 0x00, 0xF7}));
-+    host.tick(3250, &st);
-+    auto daw_switch_out = drain_outbound(host);
-+    check_packet_sizes(daw_switch_out, "daw_slot");
-+    check(has_sysex_cmd(daw_switch_out, "hw:2,0,1", 0x1C), "E2E: 2D 00 01 00 switched OLED claim to DAW Port");
-+
-+    host.on_midi("hw:2,0,2", make_packet({0xF0, 0x47, 0x00, 0x5D, 0x2D, 0x00, 0x01, 0x01, 0xF7}));
-+    host.tick(3350, &st);
-+    auto plugin_out = drain_outbound(host);
-+    check_packet_sizes(plugin_out, "plugin_slot");
-+    check(has_sysex_cmd(plugin_out, "hw:2,0,2", 0x1C), "E2E: 2D 00 01 01 switched OLED claim back to Plugin Port");
-+    check(has_sysex_cmd(plugin_out, "hw:2,0,2", 0x12), "E2E: re-emitted 0x12 knob accumulator seeds on Plugin slot return");
-+
-+    // Advance clock past echo suppression (>150ms) and send absolute CC 24 on Plugin port -> knob_set!
-+    host.on_midi("hw:2,0,2", make_packet({0xB0, 24, 90}));
-+    host.tick(3600, &st);
-+    auto abs_acts = drain_actions(host);
-+    bool got_knob_set = std::any_of(abs_acts.begin(), abs_acts.end(), [](const Action& a) {
-+        return a.kind == Action::Kind::KnobSet && a.index == 0 && a.value == 90;
-+    });
-+    check(got_knob_set, "E2E: Plugin absolute CC 24 -> knob_set(index=0, value=90)");
-+
-+    // Proactive heartbeat timer at +1500 ms
-+    host.tick(5200, &st);
-+    auto hb_out = drain_outbound(host);
-+    check_packet_sizes(hb_out, "heartbeat");
-+    check(has_sysex_cmd(hb_out, "hw:2,0,2", 0x19), "E2E: proactive 0x19 heartbeat fired via setInterval");
-+
-+    // Clean disconnect -> 0x1C release
-+    host.update_ports({}, 5300);
-+    auto bye_out = drain_outbound(host);
-+    check_packet_sizes(bye_out, "disconnect");
-+    bool released = false;
-+    for (const auto& m : bye_out) {
-+        if (m.packet.size >= 9 && m.packet.bytes[4] == 0x1C && m.packet.bytes[7] == 0x00) released = true;
-+    }
-+    check(released, "E2E: disconnect emitted 0x1C OLED release (ownerType=0x00)");
-+    check(errors.empty(), "E2E: zero JS exceptions or invalid payloads during real driver.js execution");
-+    for (const auto& e : errors) std::cerr << "  JS error: " << e << "\n";
++    // Clean disconnect
++    host.update_ports({}, 2100);
++    auto bye = drain_outbound(host);
++    check(bye.size() == 1 && bye[0].packet.size == 5 && bye[0].packet.bytes[3] == 0x00, "disconnect released display");
++    check(errors.empty(), "zero JS exceptions in generic control surface test");
 +}
 +
 +} // namespace
 +
-+int main(int argc, char** argv) {
++int main() {
 +    const auto tmp = std::filesystem::temp_directory_path() / "melodee_controller_tests";
 +    std::error_code ec;
 +    std::filesystem::remove_all(tmp, ec);
@@ -2972,7 +2995,7 @@ index 0000000..aa43627
 +        check(!s.usb_host_boot, "usb_host_boot=0 disables flag");
 +    }
 +    {
-+        // Verify plugin_card() resolves both row 0 (params[0..2]) and 6-knob visible window[0..5]
++        // Verify plugin_card() resolves both active row (params[0..2]) and visible 2x3 window[0..5]
 +        melodee::PluginPanel panel;
 +        panel.entry = 2;
 +        panel.status = melodee::PluginStatus::Ready;
@@ -3002,9 +3025,7 @@ index 0000000..aa43627
 +        check(top0 && std::string(top0->name) == "Param1", "plugin_card resolves top window row when panel.row == 1");
 +        check(bot2 && std::string(bot2->name) == "Param6", "plugin_card resolves active row when panel.row == 1");
 +    }
-+    if (argc >= 2 && argv[1] && *argv[1]) {
-+        test_real_mpk4_driver(argv[1]);
-+    }
++    test_generic_control_surface(tmp);
 +
 +    std::filesystem::remove_all(tmp, ec);
 +
@@ -3013,15 +3034,15 @@ index 0000000..aa43627
 +}
 diff --git a/tests/test_controllers.py b/tests/test_controllers.py
 new file mode 100644
-index 0000000..5af3329
+index 0000000..bf3d792
 --- /dev/null
 +++ b/tests/test_controllers.py
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,57 @@
 +# SPDX-License-Identifier: AGPL-3.0-only
 +# Copyright (C) 2026 Kerem Kilic (Ellic Studio)
-+"""QuickJS external controller plugin host (src/melodee/controllers/controller_host.*):
-+built for the host against QuickJS 2025-04-26 and run through both core unit tests and
-+(when available) an end-to-end test loading the real Akai MPK Mini IV controller plugin."""
++"""QuickJS external MIDI controller plugin host (src/melodee/controllers/controller_host.*):
++built for the host against QuickJS 2025-04-26 and run through core unit tests, settings/panel checks,
++and a self-contained multi-port control surface test."""
 +import os
 +from pathlib import Path
 +import subprocess
@@ -3033,24 +3054,8 @@ index 0000000..5af3329
 +QUICKJS_C = ["quickjs.c", "dtoa.c", "libregexp.c", "libunicode.c", "cutils.c"]
 +
 +
-+def find_mpk4_controllers():
-+    candidates = []
-+    for var in ("MELODEE_MPK4_CONTROLLERS_DIR", "MELODEE_MPK4_CONTROLLERS"):
-+        env_dir = os.environ.get(var)
-+        if env_dir:
-+            candidates.append(Path(env_dir))
-+    candidates.extend([
-+        ROOT.parent / "controllers",
-+        Path("/Users/dash/Projects/melodee-mpk-mini-4/controllers"),
-+    ])
-+    for cand in candidates:
-+        if (cand / "akai-mpk-mini-4/controller.json").is_file() and (cand / "akai-mpk-mini-4/driver.js").is_file():
-+            return cand
-+    return None
-+
-+
 +class ControllerHostTests(unittest.TestCase):
-+    def test_controller_host_and_real_driver(self):
++    def test_controller_host(self):
 +        self.assertTrue((QUICKJS / "quickjs.c").is_file(),
 +                        f"QuickJS not found in {QUICKJS}; run src/melodee/dependencies.py prepare_quickjs")
 +        cc = os.environ.get("CC", "cc")
@@ -3081,12 +3086,7 @@ index 0000000..5af3329
 +                "-o", str(binary),
 +            ], check=True)
 +
-+            cmd = [str(binary)]
-+            mpk4_dir = find_mpk4_controllers()
-+            if mpk4_dir is not None:
-+                cmd.append(str(mpk4_dir))
-+
-+            result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
++            result = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
 +            if result.stdout:
 +                print(result.stdout.strip(), flush=True)
 +            self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-4000:])
@@ -3095,6 +3095,3 @@ index 0000000..5af3329
 +
 +if __name__ == "__main__":
 +    unittest.main()
--- 
-2.54.0 (Apple Git-157)
-

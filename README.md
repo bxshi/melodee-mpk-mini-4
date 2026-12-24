@@ -12,7 +12,20 @@ Zero-touch, upgrade-safe integration between the **Akai MPK Mini IV** and **Melo
 
 ---
 
-## Quickstart
+## One-Click Web Installer (GitHub Pages)
+
+The fastest way to install Melodee OS (with the QuickJS controller host) + the Akai MPK Mini IV driver onto your MPC Sample SD card — with zero terminal commands or manual building:
+
+**Open [https://bxshi.github.io/melodee-mpk-mini-4/](https://bxshi.github.io/melodee-mpk-mini-4/)** in **Chrome, Edge, or Brave** (uses the browser File System Access API):
+
+1. On your MPC Sample, enable **Settings → SYSTEM → USB → SD Card Access** (or insert the SD card into your computer).
+2. Click **Select SD Card Root** and choose the top-level SD card folder (e.g. `MPC_Sample`, not `Melodee/`).
+3. Review the options (ARM64 `sample-base` binary, `akai-mpk-mini-4` controller driver, `Melodee/settings` auto-merge, optional `usb_host_boot=1`) and click **Install & Verify**.
+4. The installer automatically backs up your original `autorun/melodee/` files to `autorun/melodee.orig/` (once, for one-click rollback), updates `SHA256SUMS`, and **re-reads and cryptographically verifies all 5/5 SHA-256 hashes** on the SD card before telling you it is safe to eject.
+
+---
+
+## Quickstart (CLI / Local Setup)
 
 ### 1. Prepare Your Melodee SD Card (Automated)
 
@@ -60,9 +73,9 @@ Melodee OS's `sd-update.sh` only replaces `CARD/autorun/melodee/` and `autorun.*
 | **`-` / `+`** | `DAW Port` `CC 80` / `CC 81` | Melodee `-` / `+` | Undo / Redo |
 | **`SHIFT`** | `DAW Port` `CC 17` | Melodee `SHIFT` overlay + OLED Shift legend | — |
 | **`BANK A/B`** | `DAW Port` `CC 12` | Toggle Knobs: `PAGE` ↔ `MIXER` | Bank Next |
-| **`PLAY/STOP`** | `DAW Port` `CC 76` | Play / Stop (double-tap Stop = MIDI Panic) | — |
-| **`RECORD`** | `DAW Port` `CC 77` | Seq Record / Arm | — |
-| **`OVERDUB`** | `DAW Port` `CC 78` | Overdub | — |
+| **`PLAY/STOP`** | `DAW Port` `CC 76` | Play / Stop (double-tap Stop = MIDI Panic) | Continue (`play_continue`) |
+| **`RECORD`** | `DAW Port` `CC 77` | Seq Record / Arm | Quantize (`quantize`) |
+| **`OVERDUB`** | `DAW Port` `CC 78` | Sample Record / Overdub | Rec Quantize toggle (`rec_quantize`) |
 | **`LOOP`** | `DAW Port` `CC 74` | Loop toggle | — |
 | **`UNDO`** | `DAW Port` `CC 73` | Undo | Redo |
 | **`TAP TEMPO`** | `DAW Port` `CC 82` | Tap Tempo | — |
@@ -117,6 +130,12 @@ MELODEE_MPK4_CONTROLLERS_DIR=/path/to/melodee-mpk-mini-4/controllers python3 -m 
 ### Submitting Upstream to `keremimo/melodee-sample`
 
 1. Fork `keremimo/melodee-sample` and create branch `feat/controller-plugins` off `main`.
-2. Apply [patches/0001-controller-plugins-quickjs.patch](file:///Users/dash/Projects/melodee-mpk-mini-4/patches/0001-controller-plugins-quickjs.patch) — note that `base/` and `core/` submodules remain untouched so the PR stays cleanly scoped to `src/melodee/`, `Makefile`, and `tests/`.
-3. Verify CI passes (both `test-tools-and-host` and ARM64 `build-arm64` via [.github/workflows/build-and-test.yml](file:///Users/dash/Projects/melodee-mpk-mini-4/.github/workflows/build-and-test.yml)).
-4. Open the PR proposing `Melodee/Controllers/` as Melodee's universal upgrade-safe external controller plugin standard, referencing `controllers/akai-mpk-mini-4/` as the reference driver.
+2. Apply [patches/0001-controller-plugins-quickjs.patch](patches/0001-controller-plugins-quickjs.patch) — note that `base/` and `core/` submodules remain untouched so the PR stays cleanly scoped to `src/melodee/`, `Makefile`, `docs/CONTROLLERS.md`, and `tests/`.
+3. Verify CI passes (both `test-tools-and-host` and ARM64 `build-arm64` via [.github/workflows/build-and-test.yml](.github/workflows/build-and-test.yml)).
+4. Open the PR proposing `Melodee/Controllers/` as Melodee's universal upgrade-safe external controller plugin standard, referencing `controllers/akai-mpk-mini-4/` as a reference driver.
+
+---
+
+## Credits
+
+Melodee OS is the work of **Kerem Kiliç (Ellic Studio)** ([keremimo/melodee-sample](https://github.com/keremimo/melodee-sample)). The controller plugin patch follows Melodee's AGPL-3.0-only licensing and architecture.

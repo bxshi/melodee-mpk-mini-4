@@ -4,6 +4,16 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
 
 jobs:
   test-tools-and-host:
@@ -20,6 +30,12 @@ jobs:
 
       - name: Run Python tools unit tests
         run: python3 -m unittest discover -s tests -v
+
+      - name: Run Web Installer Node.js tests
+        run: |
+          if [ -f tests/test_web_installer.mjs ]; then
+            node --test tests/test_web_installer.mjs
+          fi
 
       - name: Validate controller.json
         run: |
@@ -144,3 +160,64 @@ jobs:
         with:
           name: melodee-mpk-mini-4-arm64
           path: dist/melodee-mpk-mini-4
+
+  deploy-pages:
+    name: Deploy Web SD-Card Installer (GitHub Pages)
+    runs-on: ubuntu-latest
+    needs: build-arm64
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout melodee-mpk-mini-4
+        uses: actions/checkout@v4
+
+      - name: Download ARM64 build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: melodee-mpk-mini-4-arm64
+          path: artifact
+
+      - name: Stage GitHub Pages site (_site)
+        run: |
+          mkdir -p _site/controllers/akai-mpk-mini-4 _site/releases
+          cp -R web/* _site/
+          cp controllers/akai-mpk-mini-4/controller.json controllers/akai-mpk-mini-4/driver.js _site/controllers/akai-mpk-mini-4/
+          gzip -9 -c artifact/bin/sample-base > _site/releases/sample-base.gz
+          touch _site/.nojekyll
+          python3 - <<'PY'
+          import datetime, hashlib, json, os, pathlib
+          raw_path = pathlib.Path("artifact/bin/sample-base")
+          gz_path = pathlib.Path("_site/releases/sample-base.gz")
+          sha = hashlib.sha256(raw_path.read_bytes()).hexdigest()
+          commit = os.environ.get("GITHUB_SHA", "")
+          manifest = {
+              "version": f"main-{commit[:7]}" if commit else "main",
+              "commit": commit,
+              "melodeeBaseCommit": "3914525b5b3587eb549872248510c6f1ef267ec0",
+              "buildDate": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "binaryUrl": "releases/sample-base.gz",
+              "binarySha256": sha,
+              "binarySize": raw_path.stat().st_size,
+              "gzipSize": gz_path.stat().st_size,
+              "controllerFiles": [
+                  "controllers/akai-mpk-mini-4/controller.json",
+                  "controllers/akai-mpk-mini-4/driver.js",
+              ],
+          }
+          pathlib.Path("_site/releases/manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print("Generated manifest.json:", json.dumps(manifest))
+          PY
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
