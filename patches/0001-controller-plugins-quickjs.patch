@@ -1,4 +1,4 @@
-From 4bc8a8ee377b3cbd021ae89f4cbc32760b7d20d1 Mon Sep 17 00:00:00 2001
+From 37286317ec0c02e898359977302365c5abcbfafb Mon Sep 17 00:00:00 2001
 From: Dash Shi <baoxu.shi@gmail.com>
 Date: Wed, 23 Dec 2026 19:55:57 -0800
 Subject: [PATCH] Add Melodee/Controllers QuickJS external controller plugin
@@ -6,24 +6,30 @@ Subject: [PATCH] Add Melodee/Controllers QuickJS external controller plugin
 
 ---
  Makefile                                      |    1 +
- src/melodee/controllers/controller_bridge.cpp |  430 +++++++
+ src/melodee/controllers/controller_bridge.cpp |  478 ++++++++
  src/melodee/controllers/controller_bridge.h   |   77 ++
  src/melodee/controllers/controller_host.cpp   | 1079 +++++++++++++++++
  src/melodee/controllers/controller_host.h     |  211 ++++
  src/melodee/melodee_app.cpp                   |   16 +-
  src/melodee/melodee_app.h                     |    2 +
+ src/melodee/move_screens/common.cpp           |   16 +-
+ src/melodee/pages/common.cpp                  |    3 +-
  src/melodee/pages/overlays.cpp                |   70 +-
  src/melodee/pages/page.h                      |    1 +
+ src/melodee/plugin/plugin_panel.h             |   16 +-
+ src/melodee/shell/bindings.cpp                |   26 +
+ src/melodee/shell/bindings.h                  |    4 +
  src/melodee/shell/lights.cpp                  |    1 +
  src/melodee/shell/midi_io.cpp                 |    1 +
  src/melodee/shell/midi_io.h                   |    6 +
+ src/melodee/shell/plugin_jobs.cpp             |    9 +-
  src/melodee/shell/settings.h                  |    4 +
  src/melodee/shell/shell.cpp                   |    8 +
  src/melodee/shell/shell.h                     |    6 +
  src/melodee/shell/ui_state.h                  |    7 +
- tests/controllers.cpp                         |  523 ++++++++
+ tests/controllers.cpp                         |  555 +++++++++
  tests/test_controllers.py                     |   78 ++
- 18 files changed, 2518 insertions(+), 3 deletions(-)
+ 24 files changed, 2659 insertions(+), 16 deletions(-)
  create mode 100644 src/melodee/controllers/controller_bridge.cpp
  create mode 100644 src/melodee/controllers/controller_bridge.h
  create mode 100644 src/melodee/controllers/controller_host.cpp
@@ -45,10 +51,10 @@ index 81544f1..602a6c9 100644
  # A module's fork() (src/melodee/schwung/module_fork.h): Melodee's, which a module's library finds before the C
 diff --git a/src/melodee/controllers/controller_bridge.cpp b/src/melodee/controllers/controller_bridge.cpp
 new file mode 100644
-index 0000000..a24c6c5
+index 0000000..1359eee
 --- /dev/null
 +++ b/src/melodee/controllers/controller_bridge.cpp
-@@ -0,0 +1,430 @@
+@@ -0,0 +1,478 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 +#include "melodee/controllers/controller_bridge.h"
@@ -333,10 +339,47 @@ index 0000000..a24c6c5
 +            shell.console(now_ms, [&](Context& c) { mark_controller_knob(c.ui, index, now_ms); });
 +            return;
 +        }
++        if (index < 6) {
++            bool handled_plugin = false;
++            shell.console(now_ms, [&](Context& c) {
++                auto& ui = c.ui;
++                const auto win = plugin_window_knobs(c.project, ui, c.pattern());
++                if (!win.on) return;
++                handled_plugin = true;
++                if (ui.loading || ui.update.phase != 0 || card_owns_controls(ui) || ui.menu || ui.history ||
++                    ui.options != UiState::Options::None || ui.ask != UiState::Ask::None) {
++                    return;
++                }
++                const auto& b = win.knobs[size_t(index)];
++                if (!b.bound()) return;
++                if (ui.shift) ui.shift_used = true;
++                ui.turning = -1;
++                if (a.fine) {
++                    c.fine_edit(b, a.delta);
++                } else {
++                    const auto* card = plugin_card(ui.plugin_panel, b.id);
++                    if (card && card->steps >= 2) c.apply(b, plugin_param_step(*card, b.value, a.delta));
++                    else c.apply(b, std::clamp(b.value + a.delta * 8, b.min, b.max));
++                }
++                mark_controller_knob(ui, index, now_ms);
++            });
++            if (handled_plugin) return;
++        }
 +        if (index < 3) {
 +            shell.console_turn(unsigned(index), false, a.delta, a.fine, now_ms);
 +            shell.console(now_ms, [&](Context& c) { mark_controller_knob(c.ui, index, now_ms); });
 +        } else if (index < 6) {
++            bool distinct_shift = false;
++            shell.view([&](const Context& c) {
++                const unsigned card = unsigned(index - 3);
++                const unsigned tr = c.ui.track % track_count;
++                const auto& pat = c.patterns.at[tr][c.project.tracks[tr].pattern % pattern_count];
++                const auto main_b = page_bindings(c.project, c.ui, pat, false)[card];
++                const auto shift_b = page_bindings(c.project, c.ui, pat, true)[card];
++                distinct_shift = shift_b.bound() && !(shift_b.kind == main_b.kind && shift_b.id == main_b.id);
++                return 0;
++            });
++            if (!distinct_shift) return;
 +            shell.console_turn(unsigned(index - 3), true, a.delta, a.fine, now_ms);
 +            shell.console(now_ms, [&](Context& c) { mark_controller_knob(c.ui, index, now_ms); });
 +        } else if (index == 6) {
@@ -379,10 +422,21 @@ index 0000000..a24c6c5
 +                return;
 +            }
 +            if (index < 6) {
++                if (const auto win = plugin_window_knobs(c.project, ui, c.pattern()); win.on) {
++                    const auto& b = win.knobs[size_t(index)];
++                    if (!b.bound()) return;
++                    if (ui.shift) ui.shift_used = true;
++                    ui.turning = -1;
++                    c.apply(b, b.at(pos));
++                    mark_controller_knob(ui, index, now_ms);
++                    return;
++                }
 +                const bool shifted = index >= 3;
 +                const unsigned card = unsigned(index % 3);
-+                const auto b = page_bindings(c.project, ui, c.pattern(), shifted)[card];
++                const auto main_b = page_bindings(c.project, ui, c.pattern(), false)[card];
++                const auto b = shifted ? page_bindings(c.project, ui, c.pattern(), true)[card] : main_b;
 +                if (!b.bound()) return;
++                if (shifted && b.kind == main_b.kind && b.id == main_b.id) return;
 +                if (shifted) ui.shift_used = true;
 +                ui.turning = int8_t(card);
 +                ui.turned_at = now_ms;
@@ -1953,8 +2007,49 @@ index e91a006..aa46b3e 100644
      std::atomic<bool> console_home {false};    // the screen found a panel with room: the MIDI thread opens the home once
      bool console_homed = false;                // screen thread: asked already
      melodee::SampleLibrary library; // service thread: files on the card
+diff --git a/src/melodee/move_screens/common.cpp b/src/melodee/move_screens/common.cpp
+index 796b720..48bdeba 100644
+--- a/src/melodee/move_screens/common.cpp
++++ b/src/melodee/move_screens/common.cpp
+@@ -120,12 +120,16 @@ std::array<Cell, 8> knob_cells(const Snapshot& s) {
+         if (knob_turned(s)) out[size_t(s.ui.knob_turned) % 8].turning = true;
+         return out;
+     }
+-    const auto main = page_bindings(s.project, s.ui, s.pattern, false);
+-    const auto shifted = page_bindings(s.project, s.ui, s.pattern, true);
+-    for (unsigned n = 0; n < 3; ++n) {
+-        out[n] = cell_of(s, main[n]);
+-        // A knob 4-6 whose card has no Shift job turns the card itself: its cell stays empty.
+-        if (shifted[n].bound() && !(shifted[n].kind == main[n].kind && shifted[n].id == main[n].id)) out[n + 3] = cell_of(s, shifted[n]);
++    if (const auto win = plugin_window_knobs(s.project, s.ui, s.pattern); win.on) {
++        for (unsigned n = 0; n < 6; ++n) out[n] = cell_of(s, win.knobs[n]);
++    } else {
++        const auto main = page_bindings(s.project, s.ui, s.pattern, false);
++        const auto shifted = page_bindings(s.project, s.ui, s.pattern, true);
++        for (unsigned n = 0; n < 3; ++n) {
++            out[n] = cell_of(s, main[n]);
++            // A knob 4-6 whose card has no Shift job turns the card itself: its cell stays empty.
++            if (shifted[n].bound() && !(shifted[n].kind == main[n].kind && shifted[n].id == main[n].id)) out[n + 3] = cell_of(s, shifted[n]);
++        }
+     }
+     const auto f = fader_shown(s);
+     if (f.value) {
+diff --git a/src/melodee/pages/common.cpp b/src/melodee/pages/common.cpp
+index 238f180..f4bd698 100644
+--- a/src/melodee/pages/common.cpp
++++ b/src/melodee/pages/common.cpp
+@@ -1005,7 +1005,8 @@ void describe_card(const Snapshot& s, const Binding& b, ui::KnobCard& c) {
+     }
+     case Kind::PluginParam: { // as the shell last read it from the plug-in (plugin/plugin_panel.h)
+         const unsigned k = plugin_binding_k(b.id), shown = plugin_binding_shown(b.id);
+-        const auto& card = s.ui.plugin_panel.params[k];
++        const auto* found = plugin_card(s.ui.plugin_panel, b.id);
++        const auto& card = found ? *found : s.ui.plugin_panel.params[k];
+         // Its name as the plug-in gives it (capitals, else mixed case, else over two lines: ui/knobs.cpp); its number
+         // where it has none.
+         auto name = juce::String::fromUTF8(card.name).trim();
 diff --git a/src/melodee/pages/overlays.cpp b/src/melodee/pages/overlays.cpp
-index 97f95b3..c1151ac 100644
+index 97f95b3..d71f8cc 100644
 --- a/src/melodee/pages/overlays.cpp
 +++ b/src/melodee/pages/overlays.cpp
 @@ -5,6 +5,7 @@
@@ -2008,20 +2103,20 @@ index 97f95b3..c1151ac 100644
 +        fill = std::clamp(s.ui.controller_knob_fill, 0.0f, 1.0f);
 +        bipolar = s.ui.controller_knob_bipolar;
 +    } else {
-+        const auto t = move_screens::touched(s);
-+        if (t.knob > 0) {
++        const auto cells = move_screens::knob_cells(s);
++        const auto& cell = cells[size_t(s.ui.controller_knob) % cells.size()];
++        if (cell.bound) {
++            param = juce::String::fromUTF8(cell.label.c_str());
++            val = juce::String::fromUTF8(cell.value.c_str());
++            fill = std::clamp(cell.fill, 0.0f, 1.0f);
++            bipolar = cell.bipolar;
++        } else if (const auto t = move_screens::touched(s); t.knob > 0) {
 +            param = t.card.label;
 +            val = t.card.value + (t.card.unit.isNotEmpty() ? " " + t.card.unit : juce::String());
 +            fill = std::clamp(t.card.fill, 0.0f, 1.0f);
 +            bipolar = t.card.bipolar;
 +        } else {
-+            const auto cells = move_screens::knob_cells(s);
-+            const auto& cell = cells[size_t(s.ui.controller_knob) % cells.size()];
-+            if (!cell.bound) return;
-+            param = juce::String::fromUTF8(cell.label.c_str());
-+            val = juce::String::fromUTF8(cell.value.c_str());
-+            fill = std::clamp(cell.fill, 0.0f, 1.0f);
-+            bipolar = cell.bipolar;
++            return;
 +        }
 +    }
 +
@@ -2067,6 +2162,92 @@ index fe13134..186fa42 100644
  void draw_name_sheet(ui::Paint& p, const Snapshot& s); // while ui.name is open
  void draw_sampler_map(ui::Paint& p, const Snapshot& s); // the sampler pages' map (Push), parity phase 10
  void draw_place_bar(ui::Paint& p, const Snapshot& s);   // where the music is, last of all (shell/place_bar.h)
+diff --git a/src/melodee/plugin/plugin_panel.h b/src/melodee/plugin/plugin_panel.h
+index adf4d41..c182c66 100644
+--- a/src/melodee/plugin/plugin_panel.h
++++ b/src/melodee/plugin/plugin_panel.h
+@@ -168,7 +168,7 @@ inline bool plugin_takes_shift(const PluginPanel& panel) { return panel.screen &
+ constexpr unsigned plugin_binding_k(int32_t id) {
+     return plugin_binding_shown(id) >= plugin_screen_slot ? (plugin_binding_shown(id) - plugin_screen_slot) % 3 : plugin_binding_shown(id) % 3;
+ }
+-// The panel's card for a binding id, null when that parameter is not on K1-K3 now.
++// The panel's card for a binding id (K1-K3 or the 6-knob visible window), null when not visible now.
+ inline const PluginPanelParam* plugin_card(const PluginPanel& panel, int32_t id) {
+     unsigned shown = plugin_binding_shown(id);
+     if (panel.entry != plugin_binding_entry(id) || plugin_binding_indexed(id)) return nullptr;
+@@ -177,9 +177,17 @@ inline const PluginPanelParam* plugin_card(const PluginPanel& panel, int32_t id)
+         const auto& card = panel.params[shown - plugin_screen_slot];
+         return card.used ? &card : nullptr;
+     }
+-    if (panel.screen || shown < panel.row * 3u || shown >= panel.row * 3u + 3) return nullptr;
+-    const auto& card = panel.params[shown - panel.row * 3u];
+-    return card.used ? &card : nullptr;
++    if (panel.screen) return nullptr;
++    if (shown >= panel.row * 3u && shown < panel.row * 3u + 3u) {
++        const auto& card = panel.params[shown - panel.row * 3u];
++        return card.used ? &card : nullptr;
++    }
++    const unsigned win_count = std::min<unsigned>(6u, unsigned(panel.window_rows) * 3u);
++    if (shown >= panel.window_first && shown < panel.window_first + win_count) {
++        const auto& card = panel.window[shown - panel.window_first];
++        return card.used ? &card : nullptr;
++    }
++    return nullptr;
+ }
+ // Shift + wheel on a plug-in card: `delta` of the parameter's own values when it takes fewer than plugin_param_max
+ // (a detent is never lost to the plug-in rounding it back), else `delta` thousandths of its range.
+diff --git a/src/melodee/shell/bindings.cpp b/src/melodee/shell/bindings.cpp
+index 3d493c9..b41eb07 100644
+--- a/src/melodee/shell/bindings.cpp
++++ b/src/melodee/shell/bindings.cpp
+@@ -1228,6 +1228,32 @@ PlayKnobs pad_play_knobs(const Project& project, const UiState& ui) {
+     return out;
+ }
+ 
++PluginWindowKnobs plugin_window_knobs(const Project& project, const UiState& ui, const Pattern& pattern) {
++    PluginWindowKnobs out;
++    const auto& panel = ui.plugin_panel;
++    if (panel.screen || panel.screen_set.sets || panel.status != PluginStatus::Ready || panel.window_rows == 0) return out;
++    const auto main = page_bindings(project, ui, pattern, false);
++    bool has_plugin_param = false;
++    for (unsigned k = 0; k < 3; ++k) {
++        if (main[k].kind == Binding::Kind::PluginParam &&
++            plugin_binding_entry(main[k].id) == panel.entry &&
++            plugin_binding_shown(main[k].id) < plugin_screen_slot) {
++            has_plugin_param = true;
++            break;
++        }
++    }
++    if (!has_plugin_param) return out;
++    out.on = true;
++    const unsigned count = std::min<unsigned>(6u, unsigned(panel.window_rows) * 3u);
++    for (unsigned i = 0; i < count; ++i) {
++        if (panel.window[i].used) {
++            out.knobs[i] = {Binding::Kind::PluginParam, plugin_binding(panel.entry, panel.window_first + i),
++                            0, plugin_param_max, panel.window[i].value};
++        }
++    }
++    return out;
++}
++
+ std::array<Binding, 3> page_bindings(const Project& project, const UiState& ui, const Pattern& pattern) {
+     return page_bindings(project, ui, pattern, ui.shift);
+ }
+diff --git a/src/melodee/shell/bindings.h b/src/melodee/shell/bindings.h
+index feed9dc..cdbbcac 100644
+--- a/src/melodee/shell/bindings.h
++++ b/src/melodee/shell/bindings.h
+@@ -205,6 +205,10 @@ std::array<Binding, 3> page_bindings(const Project& project, const UiState& ui,
+ // page, with no sample, a step held (its locks) or Knob FX holding the knobs: the cards then.
+ struct PlayKnobs { bool on = false; std::array<Binding, 8> knobs {}; };
+ PlayKnobs pad_play_knobs(const Project& project, const UiState& ui);
++// All 6 visible parameters on a plug-in's standard parameter page (PluginPanel::window[0..5]),
++// for multi-knob controllers so K1-K6 map 1:1 to the 2x3 arc grid on screen instead of repeating K1-K3.
++struct PluginWindowKnobs { bool on = false; std::array<Binding, 6> knobs {}; };
++PluginWindowKnobs plugin_window_knobs(const Project& project, const UiState& ui, const Pattern& pattern);
+ // The page's own cards, and its Shift row (unbound where a card has none).
+ std::array<Binding, 3> base_bindings(const Project& project, const UiState& ui, const Pattern& pattern);
+ std::array<Binding, 3> shift_bindings(const Project& project, const UiState& ui, const Pattern& pattern);
 diff --git a/src/melodee/shell/lights.cpp b/src/melodee/shell/lights.cpp
 index e1670f0..d73b409 100644
 --- a/src/melodee/shell/lights.cpp
@@ -2122,6 +2303,27 @@ index 22c3be2..4611ca7 100644
  };
  
  } // namespace melodee
+diff --git a/src/melodee/shell/plugin_jobs.cpp b/src/melodee/shell/plugin_jobs.cpp
+index b583929..b30e258 100644
+--- a/src/melodee/shell/plugin_jobs.cpp
++++ b/src/melodee/shell/plugin_jobs.cpp
+@@ -326,9 +326,14 @@ void Context::set_plugin_param(int32_t id, int value) {
+         return;
+     }
+     plugins->set_param(entry, shown, value);
+-    if (panel.entry == entry && !panel.screen)
++    if (panel.entry == entry && !panel.screen) {
++        const int16_t clamped = int16_t(std::clamp(value, 0, plugin_param_max));
+         for (unsigned k = 0; k < 3; ++k)
+-            if (panel.row * 3u + k == shown) panel.params[k].value = int16_t(std::clamp(value, 0, plugin_param_max));
++            if (panel.row * 3u + k == shown) panel.params[k].value = clamped;
++        const unsigned win_count = std::min<unsigned>(6u, unsigned(panel.window_rows) * 3u);
++        if (shown >= panel.window_first && shown < panel.window_first + win_count)
++            panel.window[shown - panel.window_first].value = clamped;
++    }
+     dirty = true;
+ }
+ 
 diff --git a/src/melodee/shell/settings.h b/src/melodee/shell/settings.h
 index b2016f5..309ed1f 100644
 --- a/src/melodee/shell/settings.h
@@ -2214,15 +2416,16 @@ index caf7bd6..8007fd6 100644
      uint8_t record_row = 0;
 diff --git a/tests/controllers.cpp b/tests/controllers.cpp
 new file mode 100644
-index 0000000..c866161
+index 0000000..9c6312e
 --- /dev/null
 +++ b/tests/controllers.cpp
-@@ -0,0 +1,523 @@
+@@ -0,0 +1,555 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 +// Host unit tests + real Akai MPK Mini IV driver.js E2E test for
 +// src/melodee/controllers/controller_host.{h,cpp} (QuickJS 2025-04-26).
 +#include "melodee/controllers/controller_host.h"
++#include "melodee/plugin/plugin_panel.h"
 +#include "melodee/shell/settings.h"
 +#include "melodee/shell/ui_state.h"
 +#include <algorithm>
@@ -2731,6 +2934,37 @@ index 0000000..c866161
 +        check(s.text().find("usb_host_boot=1\n") != std::string::npos, "usb_host_boot=1 persisted");
 +        s.read("usb_host_boot=0\n");
 +        check(!s.usb_host_boot, "usb_host_boot=0 disables flag");
++    }
++    {
++        // Verify plugin_card() resolves both row 0 (params[0..2]) and 6-knob visible window[0..5]
++        melodee::PluginPanel panel;
++        panel.entry = 2;
++        panel.status = melodee::PluginStatus::Ready;
++        panel.row = 0;
++        panel.window_first = 0;
++        panel.window_rows = 2;
++        for (unsigned i = 0; i < 6; ++i) {
++            panel.window[i].used = true;
++            std::snprintf(panel.window[i].name, sizeof(panel.window[i].name), "Param%u", i + 1);
++            panel.window[i].value = int16_t(100 * (i + 1));
++            if (i < 3) panel.params[i] = panel.window[i];
++        }
++        const auto* c0 = melodee::plugin_card(panel, melodee::plugin_binding(2, 0));
++        const auto* c3 = melodee::plugin_card(panel, melodee::plugin_binding(2, 3));
++        const auto* c5 = melodee::plugin_card(panel, melodee::plugin_binding(2, 5));
++        const auto* c6 = melodee::plugin_card(panel, melodee::plugin_binding(2, 6));
++        check(c0 && std::string(c0->name) == "Param1" && c0->value == 100, "plugin_card resolves row 0 K1");
++        check(c3 && std::string(c3->name) == "Param4" && c3->value == 400, "plugin_card resolves window row 1 K4");
++        check(c5 && std::string(c5->name) == "Param6" && c5->value == 600, "plugin_card resolves window row 1 K6");
++        check(c6 == nullptr, "plugin_card returns null past window_rows * 3");
++
++        // Last row of a 2-row page: row = 1, window_first = 0 -> window[0..2] is row 0, params[0..2] is row 1
++        panel.row = 1;
++        for (unsigned i = 0; i < 3; ++i) panel.params[i] = panel.window[3 + i];
++        const auto* top0 = melodee::plugin_card(panel, melodee::plugin_binding(2, 0));
++        const auto* bot2 = melodee::plugin_card(panel, melodee::plugin_binding(2, 5));
++        check(top0 && std::string(top0->name) == "Param1", "plugin_card resolves top window row when panel.row == 1");
++        check(bot2 && std::string(bot2->name) == "Param6", "plugin_card resolves active row when panel.row == 1");
 +    }
 +    if (argc >= 2 && argv[1] && *argv[1]) {
 +        test_real_mpk4_driver(argv[1]);
