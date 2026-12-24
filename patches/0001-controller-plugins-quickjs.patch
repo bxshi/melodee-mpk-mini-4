@@ -137,10 +137,10 @@ index 0000000..f4ff2db
 +  (`draw_controller_knob_header`), without altering standalone MPC behaviour.
 diff --git a/src/melodee/controllers/controller_bridge.cpp b/src/melodee/controllers/controller_bridge.cpp
 new file mode 100644
-index 0000000..1359eee
+index 0000000..bf1a9ce
 --- /dev/null
 +++ b/src/melodee/controllers/controller_bridge.cpp
-@@ -0,0 +1,478 @@
+@@ -0,0 +1,540 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 +#include "melodee/controllers/controller_bridge.h"
@@ -157,6 +157,7 @@ index 0000000..1359eee
 +#include "melodee/shell/project_store.h"
 +#include "melodee/shell/shell.h"
 +#include "melodee/shell/snapshot.h"
++#include "melodee/shell/zoom_view.h"
 +#include "melodee/ui/icon.h"
 +#include "melodee/ui/shades.h"
 +#include "runtime/app.h"
@@ -220,9 +221,32 @@ index 0000000..1359eee
 +    }
 +}
 +
++bool overlay_locked(const UiState& ui) {
++    return ui.loading || ui.update.phase != 0 || card_owns_controls(ui) || ui.menu || ui.history ||
++           ui.options != UiState::Options::None || ui.ask != UiState::Ask::None;
++}
++
++move_screens::Cell cell_of(const Snapshot& s, const Binding& b) {
++    move_screens::Cell c;
++    if (!b.bound()) return c;
++    ui::KnobCard card;
++    card.fill = b.fraction();
++    describe_card(s, b, card);
++    c.bound = true;
++    c.label = card.label.toStdString();
++    c.value = move_screens::card_value(card);
++    c.fill = card.fill;
++    c.bipolar = card.bipolar;
++    return c;
++}
++
 +void apply_track_level(Context& c, unsigned track, int level, int knob_index, uint32_t now_ms, bool named_track) {
 +    track %= track_count;
 +    const int clamped = std::clamp(level, 0, 127);
++    const uint8_t prev_track = c.ui.track;
++    c.ui.track = uint8_t(track);
++    c.touch_gesture(Binding {Binding::Kind::Level});
++    c.ui.track = prev_track;
 +    auto& tr = c.project.tracks[track];
 +    tr.mix.level = uint8_t(clamped);
 +    c.send({Command::Type::Level, uint8_t(track), 0, 0, int16_t(clamped)});
@@ -236,6 +260,16 @@ index 0000000..1359eee
 +}
 +
 +} // namespace
++
++std::array<move_screens::Cell, 8> controller_knob_cells(const Snapshot& s) {
++    auto out = move_screens::knob_cells(s);
++    if (!pad_play_knobs(s.project, s.ui).on) {
++        if (const auto win = plugin_window_knobs(s.project, s.ui, s.pattern); win.on) {
++            for (unsigned n = 0; n < 6; ++n) out[n] = cell_of(s, win.knobs[n]);
++        }
++    }
++    return out;
++}
 +
 +ControllerBridge::~ControllerBridge() {
 +    shutdown();
@@ -291,7 +325,7 @@ index 0000000..1359eee
 +    const auto play = pad_play_knobs(s.project, s.ui);
 +    next.knob_mode = play.on ? "play8" : "cards";
 +
-+    const auto cells = move_screens::knob_cells(s);
++    const auto cells = controller_knob_cells(s);
 +    for (int i = 0; i < 8; ++i) {
 +        auto& k = next.knobs[size_t(i)];
 +        k.index = i;
@@ -407,6 +441,20 @@ index 0000000..1359eee
 +    return "melodee_controllers=" + std::to_string(active_count_.load(std::memory_order_relaxed));
 +}
 +
++void ControllerBridge::capture_controller_knob(Shell& shell, int index, uint32_t now_ms) {
++    if (!scratch_snap_) scratch_snap_ = std::make_unique<Snapshot>();
++    shell.snapshot(*scratch_snap_, now_ms);
++    const auto cells = controller_knob_cells(*scratch_snap_);
++    const auto& cell = cells[size_t(std::clamp(index, 0, 7))];
++    shell.console(now_ms, [&](Context& c) {
++        if (cell.bound) {
++            mark_controller_knob(c.ui, index, now_ms, cell.label.c_str(), cell.value.c_str(), cell.fill, cell.bipolar);
++        } else {
++            mark_controller_knob(c.ui, index, now_ms);
++        }
++    });
++}
++
 +void ControllerBridge::apply_action(Shell& shell, const Action& a, uint32_t now_ms) {
 +    switch (a.kind) {
 +    case Action::Kind::KnobTurn: {
@@ -414,6 +462,7 @@ index 0000000..1359eee
 +        if (a.delta == 0) return;
 +        if (a.layer == "mixer") {
 +            shell.console(now_ms, [&](Context& c) {
++                if (overlay_locked(c.ui)) return;
 +                const unsigned base = (c.ui.track / 8u) * 8u;
 +                const unsigned t = (base + unsigned(index)) % track_count;
 +                const int next = std::clamp(int(c.project.tracks[t].mix.level) + a.delta, 0, 127);
@@ -422,20 +471,18 @@ index 0000000..1359eee
 +            return;
 +        }
 +        if (shell.console_knob_turn(unsigned(index), a.delta, a.fine, now_ms)) {
-+            shell.console(now_ms, [&](Context& c) { mark_controller_knob(c.ui, index, now_ms); });
++            capture_controller_knob(shell, index, now_ms);
 +            return;
 +        }
 +        if (index < 6) {
 +            bool handled_plugin = false;
++            bool edited_plugin = false;
 +            shell.console(now_ms, [&](Context& c) {
 +                auto& ui = c.ui;
 +                const auto win = plugin_window_knobs(c.project, ui, c.pattern());
 +                if (!win.on) return;
 +                handled_plugin = true;
-+                if (ui.loading || ui.update.phase != 0 || card_owns_controls(ui) || ui.menu || ui.history ||
-+                    ui.options != UiState::Options::None || ui.ask != UiState::Ask::None) {
-+                    return;
-+                }
++                if (overlay_locked(ui)) return;
 +                const auto& b = win.knobs[size_t(index)];
 +                if (!b.bound()) return;
 +                if (ui.shift) ui.shift_used = true;
@@ -447,13 +494,14 @@ index 0000000..1359eee
 +                    if (card && card->steps >= 2) c.apply(b, plugin_param_step(*card, b.value, a.delta));
 +                    else c.apply(b, std::clamp(b.value + a.delta * 8, b.min, b.max));
 +                }
-+                mark_controller_knob(ui, index, now_ms);
++                edited_plugin = true;
 +            });
++            if (edited_plugin) capture_controller_knob(shell, index, now_ms);
 +            if (handled_plugin) return;
 +        }
 +        if (index < 3) {
 +            shell.console_turn(unsigned(index), false, a.delta, a.fine, now_ms);
-+            shell.console(now_ms, [&](Context& c) { mark_controller_knob(c.ui, index, now_ms); });
++            capture_controller_knob(shell, index, now_ms);
 +        } else if (index < 6) {
 +            bool distinct_shift = false;
 +            shell.view([&](const Context& c) {
@@ -467,12 +515,13 @@ index 0000000..1359eee
 +            });
 +            if (!distinct_shift) return;
 +            shell.console_turn(unsigned(index - 3), true, a.delta, a.fine, now_ms);
-+            shell.console(now_ms, [&](Context& c) { mark_controller_knob(c.ui, index, now_ms); });
++            capture_controller_knob(shell, index, now_ms);
 +        } else if (index == 6) {
 +            shell.console_turn(3, false, a.delta, a.fine, now_ms);
-+            shell.console(now_ms, [&](Context& c) { mark_controller_knob(c.ui, 6, now_ms); });
++            capture_controller_knob(shell, 6, now_ms);
 +        } else {
 +            shell.console(now_ms, [&](Context& c) {
++                if (overlay_locked(c.ui)) return;
 +                const unsigned t = c.ui.track % track_count;
 +                const int next = std::clamp(int(c.project.tracks[t].mix.level) + a.delta, 0, 127);
 +                apply_track_level(c, t, next, 7, now_ms, false);
@@ -485,18 +534,17 @@ index 0000000..1359eee
 +        const int pos = std::clamp(a.value, 0, 127);
 +        if (a.layer == "mixer") {
 +            shell.console(now_ms, [&](Context& c) {
++                if (overlay_locked(c.ui)) return;
 +                const unsigned base = (c.ui.track / 8u) * 8u;
 +                const unsigned t = (base + unsigned(index)) % track_count;
 +                apply_track_level(c, t, pos, index, now_ms, true);
 +            });
 +            return;
 +        }
++        bool needs_capture = false;
 +        shell.console(now_ms, [&](Context& c) {
 +            auto& ui = c.ui;
-+            if (ui.loading || ui.update.phase != 0 || card_owns_controls(ui) || ui.menu || ui.history ||
-+                ui.options != UiState::Options::None || ui.ask != UiState::Ask::None) {
-+                return;
-+            }
++            if (overlay_locked(ui)) return;
 +            if (const auto play = pad_play_knobs(c.project, ui); play.on) {
 +                const auto& b = play.knobs[size_t(index)];
 +                if (!b.bound()) return;
@@ -504,7 +552,7 @@ index 0000000..1359eee
 +                ui.knob_turned_at = now_ms;
 +                ui.turning = -1;
 +                c.apply(b, b.at(pos));
-+                mark_controller_knob(ui, index, now_ms);
++                needs_capture = true;
 +                return;
 +            }
 +            if (index < 6) {
@@ -514,13 +562,26 @@ index 0000000..1359eee
 +                    if (ui.shift) ui.shift_used = true;
 +                    ui.turning = -1;
 +                    c.apply(b, b.at(pos));
-+                    mark_controller_knob(ui, index, now_ms);
++                    needs_capture = true;
 +                    return;
 +                }
 +                const bool shifted = index >= 3;
 +                const unsigned card = unsigned(index % 3);
 +                const auto main_b = page_bindings(c.project, ui, c.pattern(), false)[card];
-+                const auto b = shifted ? page_bindings(c.project, ui, c.pattern(), true)[card] : main_b;
++                auto bindings = page_bindings(c.project, ui, c.pattern(), shifted);
++                if (!ui.browse.up() && ui.page == PageId::Samples &&
++                    (bindings[card].kind == Binding::Kind::BrowseStart ||
++                     bindings[card].kind == Binding::Kind::BrowseEnd ||
++                     bindings[card].kind == Binding::Kind::BrowseZoom) &&
++                    c.browse_open(bindings[card].kind == Binding::Kind::BrowseZoom
++                                      ? unsigned(bindings[card].id)
++                                      : bindings[card].kind == Binding::Kind::BrowseEnd)) {
++                    bindings = page_bindings(c.project, ui, c.pattern(), shifted);
++                }
++                if (focus_handle(ui, bindings[card])) {
++                    bindings = page_bindings(c.project, ui, c.pattern(), shifted);
++                }
++                const auto& b = bindings[card];
 +                if (!b.bound()) return;
 +                if (shifted && b.kind == main_b.kind && b.id == main_b.id) return;
 +                if (shifted) ui.shift_used = true;
@@ -530,17 +591,18 @@ index 0000000..1359eee
 +                ui.last_pot_shift = shifted;
 +                c.apply(b, b.at(pos));
 +                release(ui.pots[card]);
-+                mark_controller_knob(ui, index, now_ms);
++                needs_capture = true;
 +            } else if (index == 6) {
 +                const auto job = fader_job(c.project, ui);
 +                if (!job.binding.bound()) return;
 +                ui.fader_moved_at = now_ms;
 +                c.apply(job.binding, job.binding.at(pos));
-+                mark_controller_knob(ui, 6, now_ms);
++                needs_capture = true;
 +            } else {
 +                apply_track_level(c, ui.track % track_count, pos, 7, now_ms, false);
 +            }
 +        });
++        if (needs_capture) capture_controller_knob(shell, index, now_ms);
 +        return;
 +    }
 +    case Action::Kind::Wheel: {
@@ -621,19 +683,21 @@ index 0000000..1359eee
 +} // namespace melodee::controllers
 diff --git a/src/melodee/controllers/controller_bridge.h b/src/melodee/controllers/controller_bridge.h
 new file mode 100644
-index 0000000..aece77e
+index 0000000..fd8c430
 --- /dev/null
 +++ b/src/melodee/controllers/controller_bridge.h
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,85 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 +#pragma once
 +#include "melodee/controllers/controller_host.h"
++#include "melodee/move_screens/parts.h"
 +#include "surface/leds.h"
 +#include <array>
 +#include <atomic>
 +#include <cstdint>
 +#include <functional>
++#include <memory>
 +#include <mutex>
 +#include <string>
 +
@@ -647,6 +711,10 @@ index 0000000..aece77e
 +struct Snapshot;
 +
 +namespace controllers {
++
++// Knob cells for external controllers: matches move_screens::knob_cells() except
++// on Plugin Edit, where K1-K6 follow the active 2x3 visible parameter window.
++std::array<move_screens::Cell, 8> controller_knob_cells(const Snapshot& s);
 +
 +// Glue connecting the standalone QuickJS ControllerHost to Melodee's Shell,
 +// MidiIo, MidiOutput, Hardware, and Snapshot.
@@ -686,10 +754,12 @@ index 0000000..aece77e
 +
 +private:
 +    void apply_action(Shell& shell, const Action& action, uint32_t now_ms);
++    void capture_controller_knob(Shell& shell, int index, uint32_t now_ms);
 +
 +    ControllerHost host_;
 +    std::string last_controllers_dir_;
 +    uint32_t last_port_scan_ms_ = 0;
++    std::unique_ptr<Snapshot> scratch_snap_;
 +
 +    mutable std::mutex state_lock_;
 +    HostState latest_state_;
@@ -704,10 +774,10 @@ index 0000000..aece77e
 +} // namespace melodee
 diff --git a/src/melodee/controllers/controller_host.cpp b/src/melodee/controllers/controller_host.cpp
 new file mode 100644
-index 0000000..2e9b3e4
+index 0000000..bf8a06e
 --- /dev/null
 +++ b/src/melodee/controllers/controller_host.cpp
-@@ -0,0 +1,1079 @@
+@@ -0,0 +1,1161 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 +#include "melodee/controllers/controller_host.h"
@@ -1163,18 +1233,58 @@ index 0000000..2e9b3e4
 +    std::vector<Timer> timers;
 +    int next_timer_id = 1;
 +
++    static constexpr size_t max_listeners_per_event = 64;
++    static constexpr size_t max_timers = 32;
++    static constexpr uint64_t js_call_budget_ms = 50;
++
 +    bool state_sent = false;
 +    HostState last_state;
 +    bool connected = false;
++    bool faulted = false;
++    uint64_t call_deadline_ms = 0;
++
++    static int interrupt_handler(JSRuntime*, void* opaque) {
++        auto* self = static_cast<Instance*>(opaque);
++        if (!self || self->call_deadline_ms == 0) return 0;
++        if (monotonic_ms() >= self->call_deadline_ms) {
++            if (!self->faulted) {
++                self->faulted = true;
++                self->host->emit_log(self->manifest.id, "script execution timed out; disabling controller");
++            }
++            return 1;
++        }
++        return 0;
++    }
++
++    struct CallBudget {
++        Instance* self = nullptr;
++        uint64_t prev_deadline = 0;
++        explicit CallBudget(Instance* inst) : self(inst) {
++            if (self) {
++                prev_deadline = self->call_deadline_ms;
++                if (prev_deadline == 0) self->call_deadline_ms = monotonic_ms() + js_call_budget_ms;
++            }
++        }
++        ~CallBudget() {
++            if (self) self->call_deadline_ms = prev_deadline;
++        }
++    };
 +
 +    ~Instance() { teardown(); }
 +
 +    void teardown() {
 +        if (!ctx) return;
-+        if (connected) {
++        if (connected && !faulted) {
 +            connected = false;
-+            for (auto& fn : on_disconnect) call_fn(fn, 0, nullptr, "onDisconnect");
++            const size_t count = on_disconnect.size();
++            for (size_t i = 0; i < count && i < on_disconnect.size() && !faulted; ++i) {
++                JSValue fn = JS_DupValue(ctx, on_disconnect[i]);
++                call_fn(fn, 0, nullptr, "onDisconnect");
++                JS_FreeValue(ctx, fn);
++            }
 +            pump_jobs();
++        } else {
++            connected = false;
 +        }
 +        for (auto& v : on_connect) JS_FreeValue(ctx, v);
 +        for (auto& v : on_disconnect) JS_FreeValue(ctx, v);
@@ -1195,23 +1305,27 @@ index 0000000..2e9b3e4
 +    }
 +
 +    void pump_jobs() {
-+        if (!rt) return;
++        if (!rt || faulted) return;
++        CallBudget budget(this);
 +        JSContext* job_ctx = nullptr;
-+        for (int n = 0; n < 64; ++n) {
++        for (int n = 0; n < 64 && !faulted; ++n) {
 +            int res = JS_ExecutePendingJob(rt, &job_ctx);
 +            if (res == 0) break;
 +            if (res < 0 && job_ctx) {
-+                host->emit_log(manifest.id, "job exception: " + js_exception_string(job_ctx));
++                if (faulted) JS_FreeValue(job_ctx, JS_GetException(job_ctx));
++                else host->emit_log(manifest.id, "job exception: " + js_exception_string(job_ctx));
 +                break;
 +            }
 +        }
 +    }
 +
 +    void call_fn(JSValueConst fn, int argc, JSValueConst* argv, const char* where) {
-+        if (!ctx || !JS_IsFunction(ctx, fn)) return;
++        if (!ctx || faulted || !JS_IsFunction(ctx, fn)) return;
++        CallBudget budget(this);
 +        JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, argc, argv);
 +        if (JS_IsException(r)) {
-+            host->emit_log(manifest.id, std::string(where) + " exception: " + js_exception_string(ctx));
++            if (faulted) JS_FreeValue(ctx, JS_GetException(ctx));
++            else host->emit_log(manifest.id, std::string(where) + " exception: " + js_exception_string(ctx));
 +        }
 +        JS_FreeValue(ctx, r);
 +    }
@@ -1222,25 +1336,43 @@ index 0000000..2e9b3e4
 +
 +    static JSValue js_on_connect(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
 +        auto* self = self_of(ctx);
-+        if (argc >= 1 && JS_IsFunction(ctx, argv[0])) self->on_connect.push_back(JS_DupValue(ctx, argv[0]));
++        if (argc >= 1 && JS_IsFunction(ctx, argv[0])) {
++            if (self->on_connect.size() >= max_listeners_per_event) {
++                return JS_ThrowRangeError(ctx, "onConnect listener limit exceeded");
++            }
++            self->on_connect.push_back(JS_DupValue(ctx, argv[0]));
++        }
 +        return JS_UNDEFINED;
 +    }
 +
 +    static JSValue js_on_disconnect(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
 +        auto* self = self_of(ctx);
-+        if (argc >= 1 && JS_IsFunction(ctx, argv[0])) self->on_disconnect.push_back(JS_DupValue(ctx, argv[0]));
++        if (argc >= 1 && JS_IsFunction(ctx, argv[0])) {
++            if (self->on_disconnect.size() >= max_listeners_per_event) {
++                return JS_ThrowRangeError(ctx, "onDisconnect listener limit exceeded");
++            }
++            self->on_disconnect.push_back(JS_DupValue(ctx, argv[0]));
++        }
 +        return JS_UNDEFINED;
 +    }
 +
 +    static JSValue js_on_state(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
 +        auto* self = self_of(ctx);
-+        if (argc >= 1 && JS_IsFunction(ctx, argv[0])) self->on_state.push_back(JS_DupValue(ctx, argv[0]));
++        if (argc >= 1 && JS_IsFunction(ctx, argv[0])) {
++            if (self->on_state.size() >= max_listeners_per_event) {
++                return JS_ThrowRangeError(ctx, "onState listener limit exceeded");
++            }
++            self->on_state.push_back(JS_DupValue(ctx, argv[0]));
++        }
 +        return JS_UNDEFINED;
 +    }
 +
 +    static JSValue js_on_midi(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
 +        auto* self = self_of(ctx);
 +        if (argc >= 2 && JS_IsString(argv[0]) && JS_IsFunction(ctx, argv[1])) {
++            if (self->on_midi.size() >= max_listeners_per_event) {
++                return JS_ThrowRangeError(ctx, "onMidi listener limit exceeded");
++            }
 +            self->on_midi.push_back({js_to_string(ctx, argv[0]), JS_DupValue(ctx, argv[1])});
 +        }
 +        return JS_UNDEFINED;
@@ -1316,6 +1448,9 @@ index 0000000..2e9b3e4
 +    static JSValue js_set_interval(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
 +        auto* self = self_of(ctx);
 +        if (argc < 2 || !JS_IsFunction(ctx, argv[1])) return JS_NewInt32(ctx, 0);
++        if (self->timers.size() >= max_timers) {
++            return JS_ThrowRangeError(ctx, "setInterval timer limit exceeded");
++        }
 +        int64_t ms = 100;
 +        if (JS_ToInt64(ctx, &ms, argv[0]) != 0) ms = 100;
 +        uint64_t period = uint64_t(std::max<int64_t>(1, ms));
@@ -1385,6 +1520,7 @@ index 0000000..2e9b3e4
 +        if (!rt) return false;
 +        JS_SetMemoryLimit(rt, 8 * 1024 * 1024);
 +        JS_SetMaxStackSize(rt, 256 * 1024);
++        JS_SetInterruptHandler(rt, interrupt_handler, this);
 +        ctx = JS_NewContext(rt);
 +        if (!ctx) {
 +            JS_FreeRuntime(rt);
@@ -1423,15 +1559,23 @@ index 0000000..2e9b3e4
 +        JS_SetPropertyStr(ctx, global, "console", console_obj);
 +        JS_FreeValue(ctx, global);
 +
-+        JSValue eval_res = JS_Eval(ctx, source.c_str(), source.size(), manifest.entry_path.c_str(), JS_EVAL_TYPE_GLOBAL);
-+        if (JS_IsException(eval_res)) {
-+            host->emit_log(manifest.id, "eval exception: " + js_exception_string(ctx));
++        {
++            CallBudget budget(this);
++            JSValue eval_res = JS_Eval(ctx, source.c_str(), source.size(), manifest.entry_path.c_str(), JS_EVAL_TYPE_GLOBAL);
++            if (JS_IsException(eval_res)) {
++                if (faulted) JS_FreeValue(ctx, JS_GetException(ctx));
++                else host->emit_log(manifest.id, "eval exception: " + js_exception_string(ctx));
++                JS_FreeValue(ctx, eval_res);
++                teardown();
++                return false;
++            }
 +            JS_FreeValue(ctx, eval_res);
++        }
++        pump_jobs();
++        if (faulted) {
 +            teardown();
 +            return false;
 +        }
-+        JS_FreeValue(ctx, eval_res);
-+        pump_jobs();
 +
 +        // Fire onConnect({ ports: { <role>: true/false, ... } })
 +        connected = true;
@@ -1441,17 +1585,24 @@ index 0000000..2e9b3e4
 +            JS_SetPropertyStr(ctx, ports_obj, role.c_str(), JS_NewBool(ctx, mp.matched() ? 1 : 0));
 +        }
 +        JS_SetPropertyStr(ctx, info, "ports", ports_obj);
-+        for (auto& fn : on_connect) {
++        const size_t connect_count = on_connect.size();
++        for (size_t i = 0; i < connect_count && i < on_connect.size() && !faulted; ++i) {
++            JSValue fn = JS_DupValue(ctx, on_connect[i]);
 +            JSValueConst args[1] = {info};
 +            call_fn(fn, 1, args, "onConnect");
++            JS_FreeValue(ctx, fn);
 +        }
 +        JS_FreeValue(ctx, info);
 +        pump_jobs();
++        if (faulted) {
++            teardown();
++            return false;
++        }
 +        return true;
 +    }
 +
 +    void dispatch_midi(const std::string& address, const MidiPacket& packet) {
-+        if (!ctx || on_midi.empty() || packet.size == 0) return;
++        if (!ctx || faulted || on_midi.empty() || packet.size == 0) return;
 +        auto it = input_to_role.find(address);
 +        if (it == input_to_role.end()) return;
 +        const std::string& role = it->second;
@@ -1470,7 +1621,7 @@ index 0000000..2e9b3e4
 +
 +        // Snapshot listeners by index in case a callback registers another.
 +        const size_t count = on_midi.size();
-+        for (size_t i = 0; i < count && i < on_midi.size(); ++i) {
++        for (size_t i = 0; i < count && i < on_midi.size() && !faulted; ++i) {
 +            if (on_midi[i].role == role || on_midi[i].role == "*") {
 +                JSValue fn = JS_DupValue(ctx, on_midi[i].fn);
 +                JSValueConst args[2] = {u8, role_v};
@@ -1484,12 +1635,13 @@ index 0000000..2e9b3e4
 +    }
 +
 +    void fire_timers(uint64_t now_ms) {
-+        if (!ctx || timers.empty()) return;
++        if (!ctx || faulted || timers.empty()) return;
 +        std::vector<int> due_ids;
 +        for (const auto& t : timers) {
 +            if (now_ms >= t.next_ms) due_ids.push_back(t.id);
 +        }
 +        for (int id : due_ids) {
++            if (faulted) break;
 +            JSValue fn = JS_UNDEFINED;
 +            for (auto& t : timers) {
 +                if (t.id == id && now_ms >= t.next_ms) {
@@ -1508,14 +1660,14 @@ index 0000000..2e9b3e4
 +    }
 +
 +    void push_state(const HostState& state) {
-+        if (!ctx || on_state.empty()) return;
++        if (!ctx || faulted || on_state.empty()) return;
 +        if (state_sent && !state_differs(last_state, state)) return;
 +        last_state = state;
 +        state_sent = true;
 +
 +        JSValue obj = build_state_object(ctx, state);
 +        const size_t count = on_state.size();
-+        for (size_t i = 0; i < count && i < on_state.size(); ++i) {
++        for (size_t i = 0; i < count && i < on_state.size() && !faulted; ++i) {
 +            JSValue fn = JS_DupValue(ctx, on_state[i]);
 +            JSValueConst args[1] = {obj};
 +            call_fn(fn, 1, args, "onState");
@@ -2093,33 +2245,6 @@ index e91a006..aa46b3e 100644
      std::atomic<bool> console_home {false};    // the screen found a panel with room: the MIDI thread opens the home once
      bool console_homed = false;                // screen thread: asked already
      melodee::SampleLibrary library; // service thread: files on the card
-diff --git a/src/melodee/move_screens/common.cpp b/src/melodee/move_screens/common.cpp
-index 796b720..48bdeba 100644
---- a/src/melodee/move_screens/common.cpp
-+++ b/src/melodee/move_screens/common.cpp
-@@ -120,12 +120,16 @@ std::array<Cell, 8> knob_cells(const Snapshot& s) {
-         if (knob_turned(s)) out[size_t(s.ui.knob_turned) % 8].turning = true;
-         return out;
-     }
--    const auto main = page_bindings(s.project, s.ui, s.pattern, false);
--    const auto shifted = page_bindings(s.project, s.ui, s.pattern, true);
--    for (unsigned n = 0; n < 3; ++n) {
--        out[n] = cell_of(s, main[n]);
--        // A knob 4-6 whose card has no Shift job turns the card itself: its cell stays empty.
--        if (shifted[n].bound() && !(shifted[n].kind == main[n].kind && shifted[n].id == main[n].id)) out[n + 3] = cell_of(s, shifted[n]);
-+    if (const auto win = plugin_window_knobs(s.project, s.ui, s.pattern); win.on) {
-+        for (unsigned n = 0; n < 6; ++n) out[n] = cell_of(s, win.knobs[n]);
-+    } else {
-+        const auto main = page_bindings(s.project, s.ui, s.pattern, false);
-+        const auto shifted = page_bindings(s.project, s.ui, s.pattern, true);
-+        for (unsigned n = 0; n < 3; ++n) {
-+            out[n] = cell_of(s, main[n]);
-+            // A knob 4-6 whose card has no Shift job turns the card itself: its cell stays empty.
-+            if (shifted[n].bound() && !(shifted[n].kind == main[n].kind && shifted[n].id == main[n].id)) out[n + 3] = cell_of(s, shifted[n]);
-+        }
-     }
-     const auto f = fader_shown(s);
-     if (f.value) {
 diff --git a/src/melodee/pages/common.cpp b/src/melodee/pages/common.cpp
 index 238f180..f4bd698 100644
 --- a/src/melodee/pages/common.cpp
@@ -2135,18 +2260,19 @@ index 238f180..f4bd698 100644
          // where it has none.
          auto name = juce::String::fromUTF8(card.name).trim();
 diff --git a/src/melodee/pages/overlays.cpp b/src/melodee/pages/overlays.cpp
-index 97f95b3..d71f8cc 100644
+index 97f95b3..2c2b610 100644
 --- a/src/melodee/pages/overlays.cpp
 +++ b/src/melodee/pages/overlays.cpp
-@@ -5,6 +5,7 @@
+@@ -5,6 +5,8 @@
  // rates, the Shift + K cards while Shift is held, and the Exit sheet after a
  // short press of Power; and over all of them the place bar.
  #include "melodee/pages/pages.h"
++#include "melodee/controllers/controller_bridge.h"
 +#include "melodee/move_screens/common.h"
  #include "melodee/shell/screen_view.h"
  #include "melodee/shell/key_marks.h"
  #include "melodee/shell/levels_keys.h"
-@@ -24,6 +25,7 @@
+@@ -24,6 +26,7 @@
  #include "melodee/shell/pattern_name.h"
  #include "melodee/shell/notice.h"
  #include <algorithm>
@@ -2154,7 +2280,7 @@ index 97f95b3..d71f8cc 100644
  #include <cstring>
  
  namespace melodee {
-@@ -80,7 +82,10 @@ void draw_overlays(Paint& p, const Snapshot& s) {
+@@ -80,7 +83,10 @@ void draw_overlays(Paint& p, const Snapshot& s) {
          (s.track().engine == EngineKind::Sampler ? pads_page : keys_page).draw(p, s);
      }
      if (!sheet && s.ui.ask != UiState::Ask::None) draw_ask_sheet(p, s); // B1 Cancel / B3 Do it before an erase
@@ -2166,7 +2292,7 @@ index 97f95b3..d71f8cc 100644
      // 16 Levels' FILE or SET (shell/levels_keys.h), or, while it is held with Chords on, what each pad plays.
      if (!sheet && !tracks && !seq && !sound && s.ui.ask == UiState::Ask::None && !s.ui.menu) {
          if (s.ui.colour_sheet) draw_colour_sheet(p, s);
-@@ -176,6 +181,69 @@ void draw_fader_header(Paint& p, const Snapshot& s) {
+@@ -176,6 +182,71 @@ void draw_fader_header(Paint& p, const Snapshot& s) {
      header(p, h);
  }
  
@@ -2177,6 +2303,8 @@ index 97f95b3..d71f8cc 100644
 +    if (s.ui.controller_knob < 0 || !s.ui.controller_knob_at || s.now < s.ui.controller_knob_at ||
 +        s.now - s.ui.controller_knob_at >= 1500)
 +        return;
++    // Do not overwrite a newer fader header readout.
++    if (fader_moved(s) && fader_card(s) < 0 && s.ui.fader_moved_at > s.ui.controller_knob_at) return;
 +
 +    juce::String param;
 +    juce::String val;
@@ -2189,7 +2317,7 @@ index 97f95b3..d71f8cc 100644
 +        fill = std::clamp(s.ui.controller_knob_fill, 0.0f, 1.0f);
 +        bipolar = s.ui.controller_knob_bipolar;
 +    } else {
-+        const auto cells = move_screens::knob_cells(s);
++        const auto cells = controllers::controller_knob_cells(s);
 +        const auto& cell = cells[size_t(s.ui.controller_knob) % cells.size()];
 +        if (cell.bound) {
 +            param = juce::String::fromUTF8(cell.label.c_str());
@@ -2334,27 +2462,81 @@ index feed9dc..cdbbcac 100644
  // The page's own cards, and its Shift row (unbound where a card has none).
  std::array<Binding, 3> base_bindings(const Project& project, const UiState& ui, const Pattern& pattern);
  std::array<Binding, 3> shift_bindings(const Project& project, const UiState& ui, const Pattern& pattern);
+diff --git a/src/melodee/shell/context.cpp b/src/melodee/shell/context.cpp
+index 03bb309..a62f3b2 100644
+--- a/src/melodee/shell/context.cpp
++++ b/src/melodee/shell/context.cpp
+@@ -1577,7 +1577,7 @@ void Context::change_setting(unsigned row, int way) {
+     if (row == Settings::MuteKind) send_mute_kind();
+     if (row == Settings::SliceFade) send_slice_fade();
+     if (row == Settings::MetronomeSound) send_click(true); // heard as it is picked
+-    if (row == Settings::UsbPort) apply_usb_port();
++    if (row == Settings::UsbPort) { ui.usb_port_user_set = true; apply_usb_port(); }
+     if (row == Settings::UsbDevOut || row == Settings::UsbDevLevel || row == Settings::UsbDevGain) ui.settings.keep_usb_device();
+     if (store) store->save_settings(ui.settings.text());
+ }
+@@ -1629,7 +1629,7 @@ void Context::set_setting(unsigned row, unsigned value) {
+     if (row == Settings::MuteKind) send_mute_kind();
+     if (row == Settings::SliceFade) send_slice_fade();
+     if (row == Settings::MetronomeSound) send_click(true); // heard as it is picked
+-    if (row == Settings::UsbPort) apply_usb_port();
++    if (row == Settings::UsbPort) { ui.usb_port_user_set = true; apply_usb_port(); }
+     if (row == Settings::UsbDevOut || row == Settings::UsbDevLevel || row == Settings::UsbDevGain) ui.settings.keep_usb_device();
+     settings_save_at = std::max<uint32_t>(now, 1) + 1000; // pots move in many steps: the card gets the last
+ }
 diff --git a/src/melodee/shell/lights.cpp b/src/melodee/shell/lights.cpp
-index e1670f0..d73b409 100644
+index e1670f0..5536044 100644
 --- a/src/melodee/shell/lights.cpp
 +++ b/src/melodee/shell/lights.cpp
-@@ -400,6 +400,7 @@ void Shell::lights(SurfaceLights& lights, uint32_t now) {
+@@ -393,14 +393,22 @@ void Shell::lights(SurfaceLights& lights, uint32_t now) {
+     }
+     ui_.user_sound_count = uint16_t(context_.user_sound_count(project_->tracks[ui_.track].engine));
+     // Melodee's settings, once the card's file has been read.
+-    if (store_ && !settings_loaded && store_->generation() != settings_seen) {
++    if (store_ && store_->generation() != settings_seen) {
+         settings_seen = store_->generation();
+         ProjectStore::View v;
+         store_->view(v);
          if (v.settings_read) {
-             ui_.settings.read(v.settings); settings_loaded = true; context_.send_click(); context_.send_repeat_velocity(); context_.send_mute_kind(); context_.send_slice_fade();
-             main_volume_from_settings();
-+            apply_usb_host_boot();
-             if (ui_.settings.usage_log) context_.usage.start(now, (long long)std::time(nullptr), melodee_version(), ui_.settings.full_features);
+-            ui_.settings.read(v.settings); settings_loaded = true; context_.send_click(); context_.send_repeat_velocity(); context_.send_mute_kind(); context_.send_slice_fade();
+-            main_volume_from_settings();
+-            if (ui_.settings.usage_log) context_.usage.start(now, (long long)std::time(nullptr), melodee_version(), ui_.settings.full_features);
++            if (!settings_loaded) {
++                ui_.settings.read(v.settings); settings_loaded = true; context_.send_click(); context_.send_repeat_velocity(); context_.send_mute_kind(); context_.send_slice_fade();
++                main_volume_from_settings();
++                apply_usb_host_boot();
++                if (ui_.settings.usage_log) context_.usage.start(now, (long long)std::time(nullptr), melodee_version(), ui_.settings.full_features);
++            } else {
++                // Keep external SD edits to usb_host_boot in sync without re-triggering host mode this session.
++                Settings disk;
++                disk.read(v.settings);
++                ui_.settings.usb_host_boot = disk.usb_host_boot;
++            }
          }
      }
+     // Issue 201: a project saved in SEQ opens there. At start its settings come after it, and they say which page that is
 diff --git a/src/melodee/shell/midi_io.cpp b/src/melodee/shell/midi_io.cpp
-index 0c2f32b..ba18421 100644
+index 0c2f32b..f6da162 100644
 --- a/src/melodee/shell/midi_io.cpp
 +++ b/src/melodee/shell/midi_io.cpp
-@@ -149,6 +149,7 @@ void Context::reset_settings() {
+@@ -149,6 +149,20 @@ void Context::reset_settings() {
  void MidiIo::receive(Context& c, const MidiPortInfo& port, const MidiPacket& packet) {
      const auto& config = c.ui.settings.midi;
      if (!packet.size || port.surface) return;
-+    if (controller_filter && controller_filter(port, packet)) return;
++    if (controller_filter && controller_filter(port, packet)) {
++        if (packet.size <= 3 && packet.bytes[0] >= 0x80 && packet.bytes[0] < 0xf0) {
++            juce::MidiMessage m(packet.bytes.data(), int(packet.size));
++            if (m.isNoteOff(true)) {
++                const int key = m.getNoteNumber();
++                if (key >= 0 && key < 128) {
++                    for (unsigned t = 0; t < track_count; ++t) {
++                        if (c.midi_held[t].test(size_t(key))) c.midi_key(t, key, 0, false);
++                    }
++                }
++            }
++        }
++        return;
++    }
      // MIDI Config's port leads the selected track, the clocks, Thru and program changes; a track with a channel of its
      // own listens on its own input (Track::midi_in); Remote listens everywhere.
      const bool config_port = port_is(config.port, port.driver, port.surface);
@@ -2440,7 +2622,7 @@ index b2016f5..309ed1f 100644
              else if (key == "stock_fader_on") stock_fader_on = value != 0;
              else if (key == "stock_fader_target") stock_fader_target = uint8_t(std::clamp(value, 0, 6));
 diff --git a/src/melodee/shell/shell.cpp b/src/melodee/shell/shell.cpp
-index c9b8d1e..8401a76 100644
+index c9b8d1e..4bead9e 100644
 --- a/src/melodee/shell/shell.cpp
 +++ b/src/melodee/shell/shell.cpp
 @@ -104,6 +104,14 @@ void Shell::start_settings(const std::string& text) {
@@ -2451,7 +2633,7 @@ index c9b8d1e..8401a76 100644
 +}
 +
 +void Shell::apply_usb_host_boot() {
-+    if (!ui_.settings.usb_host_boot || usb_host_boot_applied) return;
++    if (!ui_.settings.usb_host_boot || usb_host_boot_applied || ui_.usb_port_user_set) return;
 +    usb_host_boot_applied = true;
 +    ui_.settings.usb_port = 1;
 +    context_.apply_usb_port();
@@ -2483,7 +2665,7 @@ index 461a796..deb60a5 100644
      int leave_after_save = -1; // the save (its number, Context::save_state(); 0 none) to wait for before leaving; -1 not leaving
      bool off_after_save = false; // and then turn the MPC off instead of starting the stock app
 diff --git a/src/melodee/shell/ui_state.h b/src/melodee/shell/ui_state.h
-index caf7bd6..8007fd6 100644
+index caf7bd6..21d53d9 100644
 --- a/src/melodee/shell/ui_state.h
 +++ b/src/melodee/shell/ui_state.h
 @@ -766,6 +766,13 @@ struct UiState {
@@ -2500,12 +2682,22 @@ index caf7bd6..8007fd6 100644
      // Record's input rows for a device's wheel (shell/input_rows.h): the row in hand (source, gain, monitor, start,
      // length), and whether the wheel turns its value (gain and start, after a push) instead of moving.
      uint8_t record_row = 0;
+@@ -877,6 +884,9 @@ struct UiState {
+     // (SHIFT -) beside it (Context::undo_notice); Erased adds the bin glyph. notice() sets None.
+     enum class NoticeUndo : uint8_t { None, Erased, Changed };
+     NoticeUndo notice_undo = NoticeUndo::None;
++    // Set when the user explicitly toggles Settings > SYSTEM > USB host in this session,
++    // so a delayed card load of usb_host_boot=1 does not override their choice.
++    bool usb_port_user_set = false;
+ };
+ // What the three pots turn changed under them (a new page of values): each picks its value up again.
+ inline void release_pots(UiState& ui) { for (auto& pot : ui.pots) release(pot); }
 diff --git a/tests/controllers.cpp b/tests/controllers.cpp
 new file mode 100644
-index 0000000..7cce95f
+index 0000000..64c4304
 --- /dev/null
 +++ b/tests/controllers.cpp
-@@ -0,0 +1,526 @@
+@@ -0,0 +1,660 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 +// Host unit tests for src/melodee/controllers/controller_host.{h,cpp} (QuickJS 2025-04-26),
@@ -2975,6 +3167,139 @@ index 0000000..7cce95f
 +    check(errors.empty(), "zero JS exceptions in generic control surface test");
 +}
 +
++void test_safety_guards(const std::filesystem::path& tmp_root) {
++    // 1. Eval-time infinite loop aborted by JS_SetInterruptHandler
++    {
++        const auto dir = tmp_root / "safety_eval_hang";
++        const auto drv = dir / "hang-eval";
++        write_text(drv / "controller.json", R"({
++            "api_version": 1,
++            "id": "hang-eval",
++            "name": "Hang Eval",
++            "entry": "driver.js",
++            "ports": { "ctrl": { "match": ["HangEval"] } }
++        })");
++        write_text(drv / "driver.js", "while (true) {}");
++
++        ControllerHost host;
++        std::vector<std::string> logs;
++        host.set_log_sink([&](const std::string&, const std::string& msg) { logs.push_back(msg); });
++        host.set_controllers_dir(dir.string());
++        std::vector<PortInfo> ports = {{"hw:9,0,0", "HangEval", "HangEval MIDI", "usb", true, true, false}};
++        host.update_ports(ports, 100);
++        check(host.active_count() == 0, "eval infinite loop fails to attach");
++        check(logs.size() == 1 && logs[0].find("timed out") != std::string::npos, "eval timeout logged once");
++    }
++
++    // 2. Callback-time infinite loop faults driver and skips subsequent calls + onDisconnect
++    {
++        const auto dir = tmp_root / "safety_cb_hang";
++        const auto drv = dir / "hang-cb";
++        write_text(drv / "controller.json", R"({
++            "api_version": 1,
++            "id": "hang-cb",
++            "name": "Hang Callback",
++            "entry": "driver.js",
++            "ports": { "ctrl": { "match": ["HangCb"] } },
++            "consume_ports": ["ctrl"]
++        })");
++        write_text(drv / "driver.js", R"(
++            host.onMidi("ctrl", function(bytes) {
++                if (bytes[0] === 0xB0) { while (true) {} }
++                host.notice("AFTER_HANG");
++            });
++            host.onDisconnect(function() {
++                host.notice("DISCONNECT_SHOULD_SKIP");
++                while (true) {}
++            });
++        )");
++
++        ControllerHost host;
++        std::vector<std::string> logs;
++        host.set_log_sink([&](const std::string&, const std::string& msg) { logs.push_back(msg); });
++        host.set_controllers_dir(dir.string());
++        std::vector<PortInfo> ports = {{"hw:9,1,0", "HangCb", "HangCb MIDI", "usb", true, true, false}};
++        host.update_ports(ports, 100);
++        check(host.active_count() == 1, "callback-hang driver attached");
++
++        host.on_midi("hw:9,1,0", make_packet({0xB0, 0x01, 0x01}));
++        host.tick(110);
++        check(logs.size() == 1 && logs[0].find("timed out") != std::string::npos, "callback timeout logged once");
++
++        // Subsequent MIDI must be skipped cleanly
++        host.on_midi("hw:9,1,0", make_packet({0x90, 0x3C, 0x7F}));
++        host.tick(120);
++        check(drain_notices(host).empty(), "faulted driver skips subsequent onMidi");
++
++        // Shutdown / disconnect must skip onDisconnect (which would otherwise hang)
++        host.update_ports({}, 130);
++        check(drain_notices(host).empty(), "faulted driver skips onDisconnect on teardown");
++        check(logs.size() == 1, "faulted driver did not spam extra logs on teardown");
++    }
++
++    // 3. Listener & timer caps + clearInterval reuse + re-entrant onConnect
++    {
++        const auto dir = tmp_root / "safety_caps";
++        const auto drv = dir / "caps-driver";
++        write_text(drv / "controller.json", R"({
++            "api_version": 1,
++            "id": "caps-driver",
++            "name": "Caps Driver",
++            "entry": "driver.js",
++            "ports": { "ctrl": { "match": ["CapsDev"] } }
++        })");
++        write_text(drv / "driver.js", R"(
++            var connectOrder = [];
++            host.onConnect(function() {
++                connectOrder.push("first");
++                host.onConnect(function() { connectOrder.push("reentrant"); });
++            });
++            host.onConnect(function() {
++                connectOrder.push("second");
++                host.notice("ORDER:" + connectOrder.join(","));
++
++                var midiThrew = false;
++                for (var i = 0; i < 65; i++) {
++                    try { host.onMidi("ctrl", function() {}); }
++                    catch (e) { if (i === 64) midiThrew = true; }
++                }
++                host.notice("MIDI_CAP:" + (midiThrew ? "OK" : "FAIL"));
++
++                var timerIds = [];
++                var timerThrew = false;
++                for (var t = 0; t < 33; t++) {
++                    try { timerIds.push(host.setInterval(1000, function() {})); }
++                    catch (e) { if (t === 32) timerThrew = true; }
++                }
++                host.clearInterval(timerIds[0]);
++                var reusedOk = false;
++                try {
++                    var id = host.setInterval(1000, function() {});
++                    reusedOk = id > 0;
++                } catch (e) { reusedOk = false; }
++                host.notice("TIMER_CAP:" + (timerThrew && reusedOk ? "OK" : "FAIL"));
++            });
++        )");
++
++        ControllerHost host;
++        std::vector<std::string> logs;
++        host.set_log_sink([&](const std::string&, const std::string& msg) { logs.push_back(msg); });
++        host.set_controllers_dir(dir.string());
++        std::vector<PortInfo> ports = {{"hw:9,2,0", "CapsDev", "CapsDev MIDI", "usb", true, true, false}};
++        host.update_ports(ports, 100);
++        check(host.active_count() == 1, "caps driver attached");
++
++        auto notices = drain_notices(host);
++        auto has_notice = [&](const std::string& s) {
++            return std::find(notices.begin(), notices.end(), s) != notices.end();
++        };
++        check(has_notice("ORDER:first,second"), "re-entrant onConnect snapshot ran initial listeners safely");
++        check(has_notice("MIDI_CAP:OK"), "onMidi listener cap rejected 65th listener with RangeError");
++        check(has_notice("TIMER_CAP:OK"), "setInterval cap rejected 33rd timer and allowed reuse after clearInterval");
++        check(logs.empty(), "caps & re-entrancy test had zero uncaught exceptions");
++    }
++}
++
 +} // namespace
 +
 +int main() {
@@ -3026,6 +3351,7 @@ index 0000000..7cce95f
 +        check(bot2 && std::string(bot2->name) == "Param6", "plugin_card resolves active row when panel.row == 1");
 +    }
 +    test_generic_control_surface(tmp);
++    test_safety_guards(tmp);
 +
 +    std::filesystem::remove_all(tmp, ec);
 +
