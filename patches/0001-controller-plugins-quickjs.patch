@@ -137,10 +137,10 @@ index 0000000..f4ff2db
 +  (`draw_controller_knob_header`), without altering standalone MPC behaviour.
 diff --git a/src/melodee/controllers/controller_bridge.cpp b/src/melodee/controllers/controller_bridge.cpp
 new file mode 100644
-index 0000000..bf1a9ce
+index 0000000..a59f507
 --- /dev/null
 +++ b/src/melodee/controllers/controller_bridge.cpp
-@@ -0,0 +1,540 @@
+@@ -0,0 +1,571 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 +#include "melodee/controllers/controller_bridge.h"
@@ -205,9 +205,12 @@ index 0000000..bf1a9ce
 +}
 +
 +void mark_controller_knob(UiState& ui, int index, uint32_t now_ms, const char* label = nullptr,
-+                          const char* value = nullptr, float fill = 0.0f, bool bipolar = false) {
++                          const char* value = nullptr, float fill = 0.0f, bool bipolar = false,
++                          uint8_t kind = 0, int32_t id = 0) {
 +    ui.controller_knob = int8_t(std::clamp(index, 0, 7));
 +    ui.controller_knob_at = now_ms ? now_ms : 1;
++    ui.controller_knob_kind = kind;
++    ui.controller_knob_id = id;
 +    if (label && *label) {
 +        std::snprintf(ui.controller_knob_label, sizeof(ui.controller_knob_label), "%s", label);
 +        std::snprintf(ui.controller_knob_value, sizeof(ui.controller_knob_value), "%s", value ? value : "");
@@ -243,6 +246,7 @@ index 0000000..bf1a9ce
 +void apply_track_level(Context& c, unsigned track, int level, int knob_index, uint32_t now_ms, bool named_track) {
 +    track %= track_count;
 +    const int clamped = std::clamp(level, 0, 127);
++    if (track != c.ui.track) c.end_take();
 +    const uint8_t prev_track = c.ui.track;
 +    c.ui.track = uint8_t(track);
 +    c.touch_gesture(Binding {Binding::Kind::Level});
@@ -353,14 +357,32 @@ index 0000000..bf1a9ce
 +        now_ms - s.ui.controller_knob_at < 1500) {
 +        next.touched_knob = int(s.ui.controller_knob);
 +        next.touched_age_ms = now_ms - s.ui.controller_knob_at;
-+        if (s.ui.controller_knob_label[0] && next.touched_knob >= 0 && next.touched_knob < 8) {
++        if (next.touched_knob >= 0 && next.touched_knob < 8) {
 +            auto& tk = next.knobs[size_t(next.touched_knob)];
-+            tk.label = s.ui.controller_knob_label;
-+            tk.short_label = make_short_label(tk.label);
-+            tk.value = s.ui.controller_knob_value;
-+            tk.fill = s.ui.controller_knob_fill;
-+            tk.bipolar = s.ui.controller_knob_bipolar;
-+            tk.active = true;
++            if (s.ui.controller_knob_kind == uint8_t(Binding::Kind::PluginParam)) {
++                if (const auto* card = plugin_card(s.ui.plugin_panel, s.ui.controller_knob_id)) {
++                    tk.label = card->name;
++                    tk.short_label = make_short_label(tk.label);
++                    tk.value = card->text;
++                    tk.fill = std::clamp(float(card->value) / float(plugin_param_max), 0.0f, 1.0f);
++                    tk.bipolar = false;
++                    tk.active = true;
++                } else if (s.ui.controller_knob_label[0]) {
++                    tk.label = s.ui.controller_knob_label;
++                    tk.short_label = make_short_label(tk.label);
++                    tk.value = s.ui.controller_knob_value;
++                    tk.fill = s.ui.controller_knob_fill;
++                    tk.bipolar = s.ui.controller_knob_bipolar;
++                    tk.active = true;
++                }
++            } else if (s.ui.controller_knob_label[0]) {
++                tk.label = s.ui.controller_knob_label;
++                tk.short_label = make_short_label(tk.label);
++                tk.value = s.ui.controller_knob_value;
++                tk.fill = s.ui.controller_knob_fill;
++                tk.bipolar = s.ui.controller_knob_bipolar;
++                tk.active = true;
++            }
 +        }
 +    } else if (const auto t = move_screens::touched(s); t.knob > 0) {
 +        next.touched_knob = t.knob - 1;
@@ -441,16 +463,17 @@ index 0000000..bf1a9ce
 +    return "melodee_controllers=" + std::to_string(active_count_.load(std::memory_order_relaxed));
 +}
 +
-+void ControllerBridge::capture_controller_knob(Shell& shell, int index, uint32_t now_ms) {
++void ControllerBridge::capture_controller_knob(Shell& shell, int index, uint32_t now_ms, uint8_t kind, int32_t id) {
 +    if (!scratch_snap_) scratch_snap_ = std::make_unique<Snapshot>();
 +    shell.snapshot(*scratch_snap_, now_ms);
 +    const auto cells = controller_knob_cells(*scratch_snap_);
 +    const auto& cell = cells[size_t(std::clamp(index, 0, 7))];
 +    shell.console(now_ms, [&](Context& c) {
 +        if (cell.bound) {
-+            mark_controller_knob(c.ui, index, now_ms, cell.label.c_str(), cell.value.c_str(), cell.fill, cell.bipolar);
++            mark_controller_knob(c.ui, index, now_ms, cell.label.c_str(), cell.value.c_str(), cell.fill, cell.bipolar,
++                                 kind, id);
 +        } else {
-+            mark_controller_knob(c.ui, index, now_ms);
++            mark_controller_knob(c.ui, index, now_ms, nullptr, nullptr, 0.0f, false, kind, id);
 +        }
 +    });
 +}
@@ -477,6 +500,8 @@ index 0000000..bf1a9ce
 +        if (index < 6) {
 +            bool handled_plugin = false;
 +            bool edited_plugin = false;
++            uint8_t edited_kind = 0;
++            int32_t edited_id = 0;
 +            shell.console(now_ms, [&](Context& c) {
 +                auto& ui = c.ui;
 +                const auto win = plugin_window_knobs(c.project, ui, c.pattern());
@@ -494,9 +519,11 @@ index 0000000..bf1a9ce
 +                    if (card && card->steps >= 2) c.apply(b, plugin_param_step(*card, b.value, a.delta));
 +                    else c.apply(b, std::clamp(b.value + a.delta * 8, b.min, b.max));
 +                }
++                edited_kind = uint8_t(b.kind);
++                edited_id = b.id;
 +                edited_plugin = true;
 +            });
-+            if (edited_plugin) capture_controller_knob(shell, index, now_ms);
++            if (edited_plugin) capture_controller_knob(shell, index, now_ms, edited_kind, edited_id);
 +            if (handled_plugin) return;
 +        }
 +        if (index < 3) {
@@ -542,6 +569,8 @@ index 0000000..bf1a9ce
 +            return;
 +        }
 +        bool needs_capture = false;
++        uint8_t captured_kind = 0;
++        int32_t captured_id = 0;
 +        shell.console(now_ms, [&](Context& c) {
 +            auto& ui = c.ui;
 +            if (overlay_locked(ui)) return;
@@ -562,6 +591,8 @@ index 0000000..bf1a9ce
 +                    if (ui.shift) ui.shift_used = true;
 +                    ui.turning = -1;
 +                    c.apply(b, b.at(pos));
++                    captured_kind = uint8_t(b.kind);
++                    captured_id = b.id;
 +                    needs_capture = true;
 +                    return;
 +                }
@@ -602,7 +633,7 @@ index 0000000..bf1a9ce
 +                apply_track_level(c, ui.track % track_count, pos, 7, now_ms, false);
 +            }
 +        });
-+        if (needs_capture) capture_controller_knob(shell, index, now_ms);
++        if (needs_capture) capture_controller_knob(shell, index, now_ms, captured_kind, captured_id);
 +        return;
 +    }
 +    case Action::Kind::Wheel: {
@@ -683,7 +714,7 @@ index 0000000..bf1a9ce
 +} // namespace melodee::controllers
 diff --git a/src/melodee/controllers/controller_bridge.h b/src/melodee/controllers/controller_bridge.h
 new file mode 100644
-index 0000000..fd8c430
+index 0000000..a2b77ac
 --- /dev/null
 +++ b/src/melodee/controllers/controller_bridge.h
 @@ -0,0 +1,85 @@
@@ -754,7 +785,7 @@ index 0000000..fd8c430
 +
 +private:
 +    void apply_action(Shell& shell, const Action& action, uint32_t now_ms);
-+    void capture_controller_knob(Shell& shell, int index, uint32_t now_ms);
++    void capture_controller_knob(Shell& shell, int index, uint32_t now_ms, uint8_t kind = 0, int32_t id = 0);
 +
 +    ControllerHost host_;
 +    std::string last_controllers_dir_;
@@ -774,10 +805,10 @@ index 0000000..fd8c430
 +} // namespace melodee
 diff --git a/src/melodee/controllers/controller_host.cpp b/src/melodee/controllers/controller_host.cpp
 new file mode 100644
-index 0000000..bf8a06e
+index 0000000..43febd8
 --- /dev/null
 +++ b/src/melodee/controllers/controller_host.cpp
-@@ -0,0 +1,1161 @@
+@@ -0,0 +1,1194 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 +#include "melodee/controllers/controller_host.h"
@@ -1242,6 +1273,27 @@ index 0000000..bf8a06e
 +    bool connected = false;
 +    bool faulted = false;
 +    uint64_t call_deadline_ms = 0;
++    bool held_shift = false;
++    std::vector<std::string> held_press_controls;
++
++    void release_held_controls() {
++        if (!host) return;
++        if (held_shift) {
++            held_shift = false;
++            Action a;
++            a.kind = Action::Kind::Shift;
++            a.down = false;
++            host->enqueue_action(std::move(a));
++        }
++        for (const auto& ctl : held_press_controls) {
++            Action a;
++            a.kind = Action::Kind::Press;
++            a.control = ctl;
++            a.down = false;
++            host->enqueue_action(std::move(a));
++        }
++        held_press_controls.clear();
++    }
 +
 +    static int interrupt_handler(JSRuntime*, void* opaque) {
 +        auto* self = static_cast<Instance*>(opaque);
@@ -1249,7 +1301,9 @@ index 0000000..bf8a06e
 +        if (monotonic_ms() >= self->call_deadline_ms) {
 +            if (!self->faulted) {
 +                self->faulted = true;
++                self->release_held_controls();
 +                self->host->emit_log(self->manifest.id, "script execution timed out; disabling controller");
++                self->host->enqueue_notice(self->manifest.id + ": disabled after script timeout");
 +            }
 +            return 1;
 +        }
@@ -1286,6 +1340,7 @@ index 0000000..bf8a06e
 +        } else {
 +            connected = false;
 +        }
++        release_held_controls();
 +        for (auto& v : on_connect) JS_FreeValue(ctx, v);
 +        for (auto& v : on_disconnect) JS_FreeValue(ctx, v);
 +        for (auto& v : on_state) JS_FreeValue(ctx, v);
@@ -1432,11 +1487,20 @@ index 0000000..bf8a06e
 +                get_prop_string(ctx, arg, "control", a.control);
 +                get_prop_bool(ctx, arg, "down", a.down);
 +            }
++            if (!a.control.empty()) {
++                auto it = std::find(self->held_press_controls.begin(), self->held_press_controls.end(), a.control);
++                if (a.down) {
++                    if (it == self->held_press_controls.end()) self->held_press_controls.push_back(a.control);
++                } else if (it != self->held_press_controls.end()) {
++                    self->held_press_controls.erase(it);
++                }
++            }
 +        } else if (name == "shift") {
 +            a.kind = Action::Kind::Shift;
 +            if (JS_IsObject(arg)) {
 +                get_prop_bool(ctx, arg, "held", a.down);
 +            }
++            self->held_shift = a.down;
 +        } else {
 +            self->host->emit_log(self->manifest.id, "unknown action: " + name);
 +            return JS_UNDEFINED;
@@ -2260,19 +2324,20 @@ index 238f180..f4bd698 100644
          // where it has none.
          auto name = juce::String::fromUTF8(card.name).trim();
 diff --git a/src/melodee/pages/overlays.cpp b/src/melodee/pages/overlays.cpp
-index 97f95b3..2c2b610 100644
+index 97f95b3..d3285d7 100644
 --- a/src/melodee/pages/overlays.cpp
 +++ b/src/melodee/pages/overlays.cpp
-@@ -5,6 +5,8 @@
+@@ -5,6 +5,9 @@
  // rates, the Shift + K cards while Shift is held, and the Exit sheet after a
  // short press of Power; and over all of them the place bar.
  #include "melodee/pages/pages.h"
 +#include "melodee/controllers/controller_bridge.h"
 +#include "melodee/move_screens/common.h"
++#include "melodee/shell/bindings.h"
  #include "melodee/shell/screen_view.h"
  #include "melodee/shell/key_marks.h"
  #include "melodee/shell/levels_keys.h"
-@@ -24,6 +26,7 @@
+@@ -24,6 +27,7 @@
  #include "melodee/shell/pattern_name.h"
  #include "melodee/shell/notice.h"
  #include <algorithm>
@@ -2280,7 +2345,7 @@ index 97f95b3..2c2b610 100644
  #include <cstring>
  
  namespace melodee {
-@@ -80,7 +83,10 @@ void draw_overlays(Paint& p, const Snapshot& s) {
+@@ -80,7 +84,10 @@ void draw_overlays(Paint& p, const Snapshot& s) {
          (s.track().engine == EngineKind::Sampler ? pads_page : keys_page).draw(p, s);
      }
      if (!sheet && s.ui.ask != UiState::Ask::None) draw_ask_sheet(p, s); // B1 Cancel / B3 Do it before an erase
@@ -2292,7 +2357,7 @@ index 97f95b3..2c2b610 100644
      // 16 Levels' FILE or SET (shell/levels_keys.h), or, while it is held with Chords on, what each pad plays.
      if (!sheet && !tracks && !seq && !sound && s.ui.ask == UiState::Ask::None && !s.ui.menu) {
          if (s.ui.colour_sheet) draw_colour_sheet(p, s);
-@@ -176,6 +182,71 @@ void draw_fader_header(Paint& p, const Snapshot& s) {
+@@ -176,6 +183,85 @@ void draw_fader_header(Paint& p, const Snapshot& s) {
      header(p, h);
  }
  
@@ -2311,7 +2376,21 @@ index 97f95b3..2c2b610 100644
 +    float fill = 0.0f;
 +    bool bipolar = false;
 +
-+    if (s.ui.controller_knob_label[0]) {
++    if (s.ui.controller_knob_kind == uint8_t(Binding::Kind::PluginParam)) {
++        if (const auto* card = plugin_card(s.ui.plugin_panel, s.ui.controller_knob_id)) {
++            param = juce::String::fromUTF8(card->name);
++            val = juce::String::fromUTF8(card->text);
++            fill = std::clamp(float(card->value) / float(plugin_param_max), 0.0f, 1.0f);
++            bipolar = false;
++        } else if (s.ui.controller_knob_label[0]) {
++            param = juce::String::fromUTF8(s.ui.controller_knob_label);
++            val = juce::String::fromUTF8(s.ui.controller_knob_value);
++            fill = std::clamp(s.ui.controller_knob_fill, 0.0f, 1.0f);
++            bipolar = s.ui.controller_knob_bipolar;
++        } else {
++            return;
++        }
++    } else if (s.ui.controller_knob_label[0]) {
 +        param = juce::String::fromUTF8(s.ui.controller_knob_label);
 +        val = juce::String::fromUTF8(s.ui.controller_knob_value);
 +        fill = std::clamp(s.ui.controller_knob_fill, 0.0f, 1.0f);
@@ -2516,10 +2595,10 @@ index e1670f0..5536044 100644
      }
      // Issue 201: a project saved in SEQ opens there. At start its settings come after it, and they say which page that is
 diff --git a/src/melodee/shell/midi_io.cpp b/src/melodee/shell/midi_io.cpp
-index 0c2f32b..f6da162 100644
+index 0c2f32b..11d4c2d 100644
 --- a/src/melodee/shell/midi_io.cpp
 +++ b/src/melodee/shell/midi_io.cpp
-@@ -149,6 +149,20 @@ void Context::reset_settings() {
+@@ -149,6 +149,24 @@ void Context::reset_settings() {
  void MidiIo::receive(Context& c, const MidiPortInfo& port, const MidiPacket& packet) {
      const auto& config = c.ui.settings.midi;
      if (!packet.size || port.surface) return;
@@ -2528,9 +2607,13 @@ index 0c2f32b..f6da162 100644
 +            juce::MidiMessage m(packet.bytes.data(), int(packet.size));
 +            if (m.isNoteOff(true)) {
 +                const int key = m.getNoteNumber();
-+                if (key >= 0 && key < 128) {
++                auto it = held_by_port_.find(port.address);
++                if (it != held_by_port_.end() && key >= 0 && key < 128) {
 +                    for (unsigned t = 0; t < track_count; ++t) {
-+                        if (c.midi_held[t].test(size_t(key))) c.midi_key(t, key, 0, false);
++                        if (it->second[t].test(size_t(key))) {
++                            it->second[t].reset(size_t(key));
++                            if (c.midi_held[t].test(size_t(key))) c.midi_key(t, key, 0, false);
++                        }
 +                    }
 +                }
 +            }
@@ -2540,19 +2623,72 @@ index 0c2f32b..f6da162 100644
      // MIDI Config's port leads the selected track, the clocks, Thru and program changes; a track with a channel of its
      // own listens on its own input (Track::midi_in); Remote listens everywhere.
      const bool config_port = port_is(config.port, port.driver, port.surface);
+@@ -275,7 +293,10 @@ void MidiIo::receive(Context& c, const MidiPortInfo& port, const MidiPacket& pac
+     if (m.isNoteOff(true)) { // a note off (or on at velocity 0) ends the note wherever it is held, even after a track change
+         for (unsigned t = 0; t < track_count; ++t) {
+             int key = m.getNoteNumber();
+-            if (key >= 0 && key < 128 && c.midi_held[t].test(size_t(key))) c.midi_key(t, key, 0, false);
++            if (key >= 0 && key < 128) {
++                for (auto& [addr, tracks_held] : held_by_port_) tracks_held[t].reset(size_t(key));
++                if (c.midi_held[t].test(size_t(key))) c.midi_key(t, key, 0, false);
++            }
+         }
+         return;
+     }
+@@ -284,7 +305,10 @@ void MidiIo::receive(Context& c, const MidiPortInfo& port, const MidiPacket& pac
+         for (unsigned t = 0; t < track_count; ++t) {
+             if (!((tracks >> t) & 1)) continue;
+             int key = note_key(c.project.tracks[t], m.getNoteNumber(), c.midi_every_key(c.project.tracks[t]));
+-            if (key >= 0) c.midi_key(t, key, m.getVelocity(), true);
++            if (key >= 0) {
++                c.midi_key(t, key, m.getVelocity(), true);
++                if (key < 128 && c.midi_held[t].test(size_t(key))) held_by_port_[port.address][t].set(size_t(key));
++            }
+         }
+         return;
+     }
+@@ -334,6 +358,7 @@ void MidiIo::receive(Context& c, const MidiPortInfo& port, const MidiPacket& pac
+                 c.send({Type::Wheel, uint8_t(t), 0, 0, int16_t(value * 1000 / 127)});
+                 if (t == c.ui.track % track_count) c.record_motion(int(motion_wheel), value);
+             } else if (m.isAllNotesOff() || m.isAllSoundOff()) {
++                for (auto& [addr, tracks_held] : held_by_port_) tracks_held[t].reset();
+                 for (int k = 0; k < 128; ++k) if (c.midi_held[t].test(size_t(k))) c.midi_key(t, k, 0, false);
+             } else if (tr.engine == EngineKind::Plugin || tr.sampled()) { // the sustain pedal and the rest, as they came
+                 c.send({Type::Control, uint8_t(t), 0, uint16_t(number), int16_t(value)}); // (a MIDI track's went out above)
+@@ -484,6 +509,7 @@ void MidiIo::follow_mtc(Context& c, const MtcReader::Event& e) {
+ }
+ 
+ void MidiIo::lost(Context& c) {
++    held_by_port_.clear();
+     c.midi_release_all();
+     if (ext_running.exchange(false)) c.send({Type::ExtSync, 0, 0, 4});
+     follower.reset(); steady.reset();
+@@ -550,6 +576,7 @@ bool MidiIo::send_all(Context& c, MidiOutput& out, const MidiPacket& packet, Mid
+ }
+ 
+ void MidiIo::panic(Context& c, MidiOutput& out) {
++    held_by_port_.clear();
+     // Notes waiting for their frame would start again after it: they go; their offs, the clocks and the rest stay.
+     pending.keep_if([](const MidiOutEvent& e) { return e.kind != MidiOutEvent::Kind::NoteOn; });
+     for (const auto& port : out.ports()) {
 diff --git a/src/melodee/shell/midi_io.h b/src/melodee/shell/midi_io.h
-index 22c3be2..4611ca7 100644
+index 22c3be2..97eabdc 100644
 --- a/src/melodee/shell/midi_io.h
 +++ b/src/melodee/shell/midi_io.h
-@@ -10,6 +10,7 @@
+@@ -8,9 +8,12 @@
+ #include "runtime/app.h"
+ #include <array>
  #include <atomic>
++#include <bitset>
  #include <chrono>
  #include <cstdint>
 +#include <functional>
  #include <string>
++#include <unordered_map>
  #include <vector>
  
-@@ -39,6 +40,10 @@ class EngineHost;
+ // MIDI in and out on the MIDI thread (parity phase 9), as MIDI Config says.
+@@ -39,6 +42,10 @@ class EngineHost;
  class MidiIo {
  public:
      using Clock = std::chrono::steady_clock;
@@ -2563,11 +2699,13 @@ index 22c3be2..4611ca7 100644
      void receive(Context& c, const MidiPortInfo& port, const MidiPacket& packet); // MIDI thread
      void lost(Context& c);                                                       // an input went away
      void pump(Context& c, MidiOutput& out, Clock::time_point now);               // every pass of the MIDI loop
-@@ -101,6 +106,7 @@ private:
+@@ -101,6 +108,9 @@ private:
      bool mtc_playing = false, mtc_taken = false, mtc_held = false;
      std::atomic<bool> mtc_leads {false};
      std::atomic<unsigned> mtc_state {0}, mtc_rate {25}, mtc_code {0}, mtc_jumps {0};
 +    ControllerFilter controller_filter;
++    // Per-port held note tracking so a claimed NoteOff only releases notes started by that port.
++    std::unordered_map<std::string, std::array<std::bitset<128>, track_count>> held_by_port_;
  };
  
  } // namespace melodee
@@ -2665,10 +2803,10 @@ index 461a796..deb60a5 100644
      int leave_after_save = -1; // the save (its number, Context::save_state(); 0 none) to wait for before leaving; -1 not leaving
      bool off_after_save = false; // and then turn the MPC off instead of starting the stock app
 diff --git a/src/melodee/shell/ui_state.h b/src/melodee/shell/ui_state.h
-index caf7bd6..21d53d9 100644
+index caf7bd6..d14e1dc 100644
 --- a/src/melodee/shell/ui_state.h
 +++ b/src/melodee/shell/ui_state.h
-@@ -766,6 +766,13 @@ struct UiState {
+@@ -766,6 +766,15 @@ struct UiState {
      // A knob of a page where all eight turn a value (pad_play_knobs(), shell/bindings.h): the last turned, 0-7, and when.
      int8_t knob_turned = -1;
      uint32_t knob_turned_at = 0;
@@ -2679,10 +2817,12 @@ index caf7bd6..21d53d9 100644
 +    char controller_knob_value[24] {};
 +    float controller_knob_fill = 0.0f;
 +    bool controller_knob_bipolar = false;
++    uint8_t controller_knob_kind = 0; // Binding::Kind of the adjusted control (0 none)
++    int32_t controller_knob_id = 0;   // Binding::id (e.g. plugin_binding(entry, shown))
      // Record's input rows for a device's wheel (shell/input_rows.h): the row in hand (source, gain, monitor, start,
      // length), and whether the wheel turns its value (gain and start, after a push) instead of moving.
      uint8_t record_row = 0;
-@@ -877,6 +884,9 @@ struct UiState {
+@@ -877,6 +886,9 @@ struct UiState {
      // (SHIFT -) beside it (Context::undo_notice); Erased adds the bin glyph. notice() sets None.
      enum class NoticeUndo : uint8_t { None, Erased, Changed };
      NoticeUndo notice_undo = NoticeUndo::None;
@@ -2694,10 +2834,10 @@ index caf7bd6..21d53d9 100644
  inline void release_pots(UiState& ui) { for (auto& pot : ui.pots) release(pot); }
 diff --git a/tests/controllers.cpp b/tests/controllers.cpp
 new file mode 100644
-index 0000000..64c4304
+index 0000000..2d54acd
 --- /dev/null
 +++ b/tests/controllers.cpp
-@@ -0,0 +1,660 @@
+@@ -0,0 +1,723 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 +// Host unit tests for src/melodee/controllers/controller_host.{h,cpp} (QuickJS 2025-04-26),
@@ -3191,7 +3331,8 @@ index 0000000..64c4304
 +        check(logs.size() == 1 && logs[0].find("timed out") != std::string::npos, "eval timeout logged once");
 +    }
 +
-+    // 2. Callback-time infinite loop faults driver and skips subsequent calls + onDisconnect
++    // 2. Callback-time infinite loop faults driver, releases held controls, emits notice,
++    //    keeps consume_ports claimed, and skips subsequent calls + onDisconnect
 +    {
 +        const auto dir = tmp_root / "safety_cb_hang";
 +        const auto drv = dir / "hang-cb";
@@ -3205,7 +3346,12 @@ index 0000000..64c4304
 +        })");
 +        write_text(drv / "driver.js", R"(
 +            host.onMidi("ctrl", function(bytes) {
-+                if (bytes[0] === 0xB0) { while (true) {} }
++                if (bytes[0] === 0xB0 && bytes[1] === 0x01) {
++                    host.action("shift", { held: true });
++                    host.action("press", { control: "minus", down: true });
++                    return;
++                }
++                if (bytes[0] === 0xB0 && bytes[1] === 0x02) { while (true) {} }
 +                host.notice("AFTER_HANG");
 +            });
 +            host.onDisconnect(function() {
@@ -3222,9 +3368,31 @@ index 0000000..64c4304
 +        host.update_ports(ports, 100);
 +        check(host.active_count() == 1, "callback-hang driver attached");
 +
-+        host.on_midi("hw:9,1,0", make_packet({0xB0, 0x01, 0x01}));
++        // Hold shift and minus before triggering timeout
++        host.on_midi("hw:9,1,0", make_packet({0xB0, 0x01, 0x7F}));
++        host.tick(105);
++        auto held_actions = drain_actions(host);
++        check(held_actions.size() == 2 && held_actions[0].kind == Action::Kind::Shift && held_actions[0].down &&
++                  held_actions[1].kind == Action::Kind::Press && held_actions[1].control == "minus" && held_actions[1].down,
++              "driver held shift and minus prior to fault");
++
++        // Trigger timeout in onMidi
++        host.on_midi("hw:9,1,0", make_packet({0xB0, 0x02, 0x01}));
 +        host.tick(110);
 +        check(logs.size() == 1 && logs[0].find("timed out") != std::string::npos, "callback timeout logged once");
++        check(host.claims_input("hw:9,1,0"), "faulted driver keeps consume_ports claimed");
++
++        auto fault_notices = drain_notices(host);
++        check(fault_notices.size() == 1 && fault_notices[0] == "hang-cb: disabled after script timeout",
++              "timeout emits disabled notice");
++
++        auto released = drain_actions(host);
++        bool shift_up = false, minus_up = false;
++        for (const auto& a : released) {
++            if (a.kind == Action::Kind::Shift && !a.down) shift_up = true;
++            if (a.kind == Action::Kind::Press && a.control == "minus" && !a.down) minus_up = true;
++        }
++        check(shift_up && minus_up, "timeout natively releases held shift and minus");
 +
 +        // Subsequent MIDI must be skipped cleanly
 +        host.on_midi("hw:9,1,0", make_packet({0x90, 0x3C, 0x7F}));
@@ -3234,7 +3402,42 @@ index 0000000..64c4304
 +        // Shutdown / disconnect must skip onDisconnect (which would otherwise hang)
 +        host.update_ports({}, 130);
 +        check(drain_notices(host).empty(), "faulted driver skips onDisconnect on teardown");
++        check(drain_actions(host).empty(), "already-released controls are not double-released on teardown");
 +        check(logs.size() == 1, "faulted driver did not spam extra logs on teardown");
++    }
++
++    // 2b. Normal disconnect natively releases any held shift/press controls
++    {
++        const auto dir = tmp_root / "safety_disconnect_release";
++        const auto drv = dir / "disc-rel";
++        write_text(drv / "controller.json", R"({
++            "api_version": 1,
++            "id": "disc-rel",
++            "name": "Disconnect Release",
++            "entry": "driver.js",
++            "ports": { "ctrl": { "match": ["DiscRel"] } }
++        })");
++        write_text(drv / "driver.js", R"(
++            host.onConnect(function() {
++                host.action("shift", { held: true });
++                host.action("press", { control: "plus", down: true });
++            });
++        )");
++
++        ControllerHost host;
++        host.set_controllers_dir(dir.string());
++        std::vector<PortInfo> ports = {{"hw:9,3,0", "DiscRel", "DiscRel MIDI", "usb", true, true, false}};
++        host.update_ports(ports, 100);
++        (void)drain_actions(host);
++
++        host.update_ports({}, 200);
++        auto released = drain_actions(host);
++        bool shift_up = false, plus_up = false;
++        for (const auto& a : released) {
++            if (a.kind == Action::Kind::Shift && !a.down) shift_up = true;
++            if (a.kind == Action::Kind::Press && a.control == "plus" && !a.down) plus_up = true;
++        }
++        check(shift_up && plus_up, "disconnect natively releases held shift and plus");
 +    }
 +
 +    // 3. Listener & timer caps + clearInterval reuse + re-entrant onConnect
