@@ -90,7 +90,10 @@ jobs:
       - name: Fetch Melodee build dependencies for ARM64 binary
         run: |
           python3 -c '
-          import importlib.util, pathlib, subprocess
+          import importlib.util, inspect, pathlib, subprocess, tarfile
+          if "filter" not in inspect.signature(tarfile.TarFile.extractall).parameters:
+              _orig = tarfile.TarFile.extractall
+              tarfile.TarFile.extractall = lambda self, path=".", members=None, *, numeric_owner=False, filter=None: _orig(self, path, members=members, numeric_owner=numeric_owner)
           root = pathlib.Path("/tmp/melodee-sample")
           # Prepare JUCE + Melodee binary dependencies (skipping external ONNX notes weights)
           juce = root / "build/deps/JUCE"
