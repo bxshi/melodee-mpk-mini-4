@@ -410,7 +410,7 @@ CONTROL_PROMPTS: list[tuple[str, str, str]] = [
     ("bank_ab", "Press BANK A/B", "cc"),
     ("play_stop", "Press PLAY/STOP", "cc"),
     ("record", "Press RECORD", "cc"),
-    ("overdub", "Press OVERDUB", "cc"),
+    ("overdub", "Press OVERDUB / STOP (or wait to skip if your unit doesn't have one)", "cc"),
     ("loop", "Press LOOP", "cc"),
     ("undo", "Press UNDO", "cc"),
     ("tap_tempo", "Press TAP TEMPO", "cc"),

@@ -62,21 +62,22 @@ jobs:
   build-arm64:
     name: Build ARM64 Melodee Binary & Release Bundle
     runs-on: ubuntu-24.04-arm
+    container: debian:bookworm
     needs: test-tools-and-host
     steps:
-      - name: Checkout melodee-mpk-mini-4
-        uses: actions/checkout@v4
-
-      - name: Install build dependencies
+      - name: Install build dependencies (Debian Bookworm GCC 12 / GLIBC 2.36)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt-get update
+          apt-get install -y --no-install-recommends \
             g++ make git ca-certificates pkg-config python3 patch \
             libasound2-dev libsystemd-dev dbus libdrm-dev libfreetype6-dev libfontconfig1-dev \
             fonts-liberation g++-arm-linux-gnueabihf \
             libgl1 libx11-6 libxext6 libxrandr2 libxcursor1 libxrender1 libxinerama1 libxi6 libxfixes3 \
             libcairo2 libxcb1 libxcb-util1 libxcb-cursor0 libxcb-keysyms1 libxcb-xkb1 libxkbcommon-x11-0 \
             libsndfile1 libsamplerate0 libfftw3-double3 libfftw3-single3 libssl-dev
+
+      - name: Checkout melodee-mpk-mini-4
+        uses: actions/checkout@v4
 
       - name: Clone melodee-sample with submodules & apply patch
         run: |

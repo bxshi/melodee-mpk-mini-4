@@ -926,6 +926,14 @@
     }
   }
 
+  // Hardware-verified on FW v1.43: transport/undo/loop buttons emit pulse-only 127 (no 0 release).
+  // Emit down:true followed immediately by down:false so Melodee Shell never sees a stuck button.
+  function pulsePress(control, down) {
+    if (!down) return;
+    host.action("press", { control: control, down: true });
+    host.action("press", { control: control, down: false });
+  }
+
   function handleDawCc(cc, val) {
     const now = host.nowMs();
     const down = val >= 64;
@@ -997,47 +1005,45 @@
       return;
     }
 
-    // PLAY/STOP (CC 76): play/stop toggle; double-tap Stop = panic
+    // PLAY/STOP (CC 76, pulse-only 127): play/stop toggle; double-tap Stop = panic
     if (cc === cfg.playCc) {
       if (down) {
         const isPlaying = !!(lastState && lastState.playing);
         if (isPlaying && !shiftHeld) {
           lastStopPressMs = now;
-          triggerPress(cc, true, "stop");
+          pulsePress("stop", true);
         } else if (!shiftHeld && (now - lastStopPressMs) <= DOUBLE_TAP_STOP_MS) {
           lastStopPressMs = -10000;
           host.notice("PANIC");
-          triggerPress(cc, true, "panic");
+          pulsePress("panic", true);
         } else {
-          triggerPress(cc, true, "play");
+          pulsePress("play", true);
         }
-      } else {
-        triggerPress(cc, false, "play");
       }
       return;
     }
 
-    // RECORD (CC 77)
+    // RECORD (CC 77, pulse-only 127)
     if (cc === cfg.recordCc) {
-      triggerPress(cc, down, "record");
+      pulsePress("record", down);
       return;
     }
 
-    // OVERDUB (CC 78)
+    // OVERDUB (CC 78, pulse-only 127)
     if (cc === cfg.overdubCc) {
-      triggerPress(cc, down, "overdub");
+      pulsePress("overdub", down);
       return;
     }
 
-    // LOOP (CC 74)
+    // LOOP (CC 74, pulse-only 127)
     if (cc === cfg.loopCc) {
-      triggerPress(cc, down, "loop");
+      pulsePress("loop", down);
       return;
     }
 
-    // UNDO (CC 73): undo (Shift -> redo)
+    // UNDO (CC 73, pulse-only 127): undo (Shift -> redo)
     if (cc === cfg.undoCc) {
-      triggerPress(cc, down, shiftHeld ? "redo" : "undo");
+      pulsePress(shiftHeld ? "redo" : "undo", down);
       return;
     }
 

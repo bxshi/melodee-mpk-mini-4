@@ -4,6 +4,7 @@ __pycache__/
 .DS_Store
 build/
 dist/
+probe_report.json
 probe_report*.json
 .pytest_cache/
 .venv/

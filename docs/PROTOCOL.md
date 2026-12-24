@@ -56,17 +56,22 @@ When connected over USB-C, the Akai MPK Mini IV exposes **4 IN** and **5 OUT** v
 
 | Control | Default CC | Encoding / Values |
 | :--- | :---: | :--- |
-| **Push-Encoder Turn** | `CC 14` (alt `CC 72`) | Relative 2's-complement (`1..63` = +n, `127..65` = -n) |
-| **Push-Encoder Click** | `CC 13` | `127` press / `0` release |
-| **`-` / `+`** | `CC 80` / `CC 81` | `127` press / `0` release |
-| **`SHIFT`** | `CC 17` | `127` held / `0` released (also firmware fine-adjust) |
-| **`BANK A/B`** | `CC 12` | `127` press / `0` release |
-| **`UNDO`** | `CC 73` | `127` press / `0` release |
-| **`LOOP`** | `CC 74` | `127` press / `0` release |
-| **`PLAY/STOP`** | `CC 76` | `127` press / `0` release |
-| **`RECORD`** | `CC 77` | `127` press / `0` release |
-| **`OVERDUB`** | `CC 78` | `127` press / `0` release |
-| **`TAP TEMPO`** | `CC 82` | `127` press / `0` release |
+| **Push-Encoder Turn** | `CC 14` (alt `CC 72`) | Relative 2's-complement (`1..63` = +n, `127..65` = -n; `CC 14` verified on `FW v1.43` `DAW Port`) |
+| **Push-Encoder Click** | `CC 13` | Momentary: `127` press / `0` release |
+| **`-` / `+`** | `CC 80` / `CC 81` | Momentary: `127` press / `0` release |
+| **`SHIFT`** | `CC 17` | Momentary: `127` held / `0` released (also firmware fine-adjust) |
+| **`BANK A/B`** | `CC 12` | Momentary: `127` press / `0` release |
+| **`UNDO`** | `CC 73` | **Pulse-only**: `127` on press (no `0` release event sent) |
+| **`LOOP`** | `CC 74` | **Pulse-only**: `127` on press (no `0` release event sent) |
+| **`PLAY/STOP`** | `CC 76` | **Pulse-only**: `127` on press (no `0` release event sent) |
+| **`RECORD`** | `CC 77` | **Pulse-only**: `127` on press (no `0` release event sent) |
+| **`OVERDUB`** | `CC 78` | Treated as pulse-only (`127` press) when present |
+| **`TAP TEMPO`** | `CC 82` | Momentary: `127` press / `0` release |
+
+> [!NOTE]
+> **Live `FW v1.43` Interactive Probe Notes (`probe_report.json`):**
+> - In `DAW` mode, pads (`36..51`, Ch 10) mirror identically on **both** `MIDI Port` and `DAW Port` (and in `PLUGIN` mode on `Plugin Port`), confirming why `consume_ports` must filter `daw`, `plugin`, and `sw_control` before `MidiIo::receive()`.
+> - Pulse-only transport buttons (`CC 73`, `74`, `76`, `77`) emit only `127` with no `0` release message, so `driver.js` emits an immediate press+release pulse for those controls.
 
 ---
 
