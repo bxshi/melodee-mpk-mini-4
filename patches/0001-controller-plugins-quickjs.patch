@@ -1,4 +1,4 @@
-From 37286317ec0c02e898359977302365c5abcbfafb Mon Sep 17 00:00:00 2001
+From c13641f0c5129ce9a983f0526883e79fb12dec59 Mon Sep 17 00:00:00 2001
 From: Dash Shi <baoxu.shi@gmail.com>
 Date: Wed, 23 Dec 2026 19:55:57 -0800
 Subject: [PATCH] Add Melodee/Controllers QuickJS external controller plugin
@@ -27,9 +27,9 @@ Subject: [PATCH] Add Melodee/Controllers QuickJS external controller plugin
  src/melodee/shell/shell.cpp                   |    8 +
  src/melodee/shell/shell.h                     |    6 +
  src/melodee/shell/ui_state.h                  |    7 +
- tests/controllers.cpp                         |  555 +++++++++
+ tests/controllers.cpp                         |  591 +++++++++
  tests/test_controllers.py                     |   78 ++
- 24 files changed, 2659 insertions(+), 16 deletions(-)
+ 24 files changed, 2695 insertions(+), 16 deletions(-)
  create mode 100644 src/melodee/controllers/controller_bridge.cpp
  create mode 100644 src/melodee/controllers/controller_bridge.h
  create mode 100644 src/melodee/controllers/controller_host.cpp
@@ -2416,10 +2416,10 @@ index caf7bd6..8007fd6 100644
      uint8_t record_row = 0;
 diff --git a/tests/controllers.cpp b/tests/controllers.cpp
 new file mode 100644
-index 0000000..9c6312e
+index 0000000..aa43627
 --- /dev/null
 +++ b/tests/controllers.cpp
-@@ -0,0 +1,555 @@
+@@ -0,0 +1,591 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 +// Host unit tests + real Akai MPK Mini IV driver.js E2E test for
@@ -2742,38 +2742,38 @@ index 0000000..9c6312e
 +    };
 +    check_packet_sizes(all_out, "connect");
 +
-+    // Verify connect sequence: Inquiry on sw_control, 0x62 DAW slot select, 0x1C OLED claim on daw
++    // Verify connect sequence: Inquiry on sw_control, 0x62 Slot 2 (PLUGIN) select, 0x1C OLED claim on plugin
 +    bool sent_inquiry = false;
-+    bool sent_slot_daw = false;
-+    bool sent_oled_claim_daw = false;
++    bool sent_slot_plugin = false;
++    bool sent_oled_claim_plugin = false;
 +    for (const auto& m : all_out) {
 +        if (m.address == "hw:2,0,3" && m.packet.size == 6 &&
 +            m.packet.bytes[0] == 0xF0 && m.packet.bytes[1] == 0x7E && m.packet.bytes[3] == 0x06 && m.packet.bytes[4] == 0x01) {
 +            sent_inquiry = true;
 +        }
 +        if (m.packet.size == 9 && m.packet.bytes[0] == 0xF0 && m.packet.bytes[1] == 0x47 &&
-+            m.packet.bytes[3] == 0x5D && m.packet.bytes[4] == 0x62 && m.packet.bytes[7] == 0x01) {
-+            sent_slot_daw = true;
++            m.packet.bytes[3] == 0x5D && m.packet.bytes[4] == 0x62 && m.packet.bytes[7] == 0x02) {
++            sent_slot_plugin = true;
 +        }
-+        if (m.address == "hw:2,0,1" && m.packet.size == 25 && m.packet.bytes[4] == 0x1C && m.packet.bytes[7] == 0x02) {
-+            sent_oled_claim_daw = true;
++        if (m.address == "hw:2,0,2" && m.packet.size == 25 && m.packet.bytes[4] == 0x1C && m.packet.bytes[7] == 0x01) {
++            sent_oled_claim_plugin = true;
 +        }
 +    }
 +    check(sent_inquiry, "E2E: sent Universal Device Inquiry on Software Control Port");
-+    check(sent_slot_daw, "E2E: sent 0x62 Slot 1 (DAW) auto-select");
-+    check(sent_oled_claim_daw, "E2E: sent 0x1C OLED claim (ownerType=0x02) on DAW Port");
++    check(sent_slot_plugin, "E2E: sent 0x62 Slot 2 (PLUGIN) auto-select");
++    check(sent_oled_claim_plugin, "E2E: sent 0x1C OLED claim (ownerType=0x01) on Plugin Port");
 +
-+    // Feed real FW v1.43 35-byte Inquiry reply on sw_control + 0x19 ping on daw
++    // Feed real FW v1.43 35-byte Inquiry reply on sw_control + 0x19 ping on plugin
 +    MidiPacket inquiry_reply = make_packet({
 +        0xF0, 0x7E, 0x7F, 0x06, 0x02, 0x47, 0x5D, 0x00, 0x19, 0x00, 0x01, 0x04, 0x03,
 +        0x00, 0x00, 0x00, 0x00, 0x00,
 +        0x45, 0x38, 0x32, 0x35, 0x31, 0x32, 0x32, 0x36, 0x37, 0x39, 0x34, 0x39, 0x36, 0x32, 0x35, 0x00, 0xF7
 +    });
 +    check(host.on_midi("hw:2,0,3", inquiry_reply), "E2E: Inquiry reply on sw_control consumed");
-+    check(host.on_midi("hw:2,0,1", make_packet({0xF0, 0x47, 0x00, 0x5D, 0x19, 0x00, 0x00, 0xF7})),
-+          "E2E: 0x19 heartbeat ping consumed");
++    check(host.on_midi("hw:2,0,2", make_packet({0xF0, 0x47, 0x00, 0x5D, 0x19, 0x00, 0x00, 0xF7})),
++          "E2E: 0x19 heartbeat ping consumed on Plugin Port");
 +
-+    // Push realistic Melodee state (Home View + Pad LEDs + Tempo Sync)
++    // Push realistic Melodee state (3-line Home View + 0x12 knob seeds + Pad LEDs + Tempo Sync)
 +    HostState st;
 +    st.track_index = 0;
 +    st.track_name = "Kit";
@@ -2801,10 +2801,23 @@ index 0000000..9c6312e
 +    host.tick(1100, &st);
 +    auto state_out = drain_outbound(host);
 +    check_packet_sizes(state_out, "state");
-+    check(has_sysex_cmd(state_out, "hw:2,0,1", 0x19), "E2E: replied to 0x19 heartbeat ping");
-+    check(has_sysex_cmd(state_out, "hw:2,0,1", 0x14), "E2E: sent 0x14 OLED line format on DAW port");
-+    check(has_sysex_cmd(state_out, "hw:2,0,1", 0x10), "E2E: sent 0x10 OLED line text on DAW port");
++    check(has_sysex_cmd(state_out, "hw:2,0,2", 0x19), "E2E: replied to 0x19 heartbeat ping on Plugin Port");
++    check(has_sysex_cmd(state_out, "hw:2,0,2", 0x14), "E2E: sent 0x14 OLED line format on Plugin Port");
++    check(has_sysex_cmd(state_out, "hw:2,0,2", 0x10), "E2E: sent 0x10 OLED line text on Plugin Port");
++    check(has_sysex_cmd(state_out, "hw:2,0,2", 0x12), "E2E: emitted 0x12 knob accumulator seeds on Plugin Port");
 +    check(has_sysex_cmd(state_out, "", 0x6C), "E2E: sent 0x6C tempo sync");
++    check(!has_sysex_cmd(state_out, "hw:2,0,2", 0x71), "E2E: deferred 0x71 blit after Home View enter (>=60ms)");
++
++    // Verify exclusively 3-line 24px layouts (0x02 or 0x03) — never 5-line 0x00
++    bool only_3line = true;
++    for (const auto& m : state_out) {
++        if (m.packet.size >= 8 && m.packet.bytes[0] == 0xF0 && m.packet.bytes[1] == 0x47 &&
++            m.packet.bytes[3] == 0x5D && (m.packet.bytes[4] == 0x14 || m.packet.bytes[4] == 0x10)) {
++            uint8_t layout = m.packet.bytes[7];
++            if (layout != 0x02 && layout != 0x03) only_3line = false;
++        }
++    }
++    check(only_3line, "E2E: Home View uses exclusively 3-line 24px layouts (0x02/0x03)");
 +
 +    bool sent_pad_led = false;
 +    for (const auto& m : state_out) {
@@ -2816,8 +2829,14 @@ index 0000000..9c6312e
 +    }
 +    check(sent_pad_led, "E2E: sent Ch 7 (0x96) pad RGB LEDs on MIDI port");
 +
++    // Advance >= 65ms so deferred Home View 8px strip 0x71 flushes cleanly
++    host.tick(1165, &st);
++    auto strip_out = drain_outbound(host);
++    check_packet_sizes(strip_out, "home_strip");
++    check(has_sysex_cmd(strip_out, "hw:2,0,2", 0x71), "E2E: deferred Home View 0x71 bottom strip flushed after >=60ms");
++
 +    // Feed DAW controls: relative K2 (+3), Push-Encoder turn (-1 on CC 14), Click (CC 13), Bank A/B (CC 12), Record (CC 77)
-+    host.on_midi("hw:2,0,1", make_packet({0xB0, 25, 3}));   // K2 relative +3
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 25, 3}));   // K2 relative +3 (enters Knob HUD!)
 +    host.on_midi("hw:2,0,1", make_packet({0xB0, 14, 127})); // Wheel -1
 +    host.on_midi("hw:2,0,1", make_packet({0xB0, 13, 127})); // Push down
 +    host.on_midi("hw:2,0,1", make_packet({0xB0, 13, 0}));   // Push up
@@ -2869,28 +2888,45 @@ index 0000000..9c6312e
 +    check(got_rec_quant, "E2E: SHIFT + CC 78 -> press(rec_quantize)");
 +    check(got_metro, "E2E: SHIFT + CC 82 -> press(metronome)");
 +    check(got_play_cont, "E2E: SHIFT + CC 76 -> press(play_continue)");
++    (void)drain_outbound(host);
 +
-+    // Verify 0x71 tiled Active Encoder Turn HUD packets (all <= 256 bytes!)
++    // Wait for any earlier HUD to expire cleanly back to Home View, then trigger fresh HUD enter via touched_knob
++    host.tick(3000, &st);
++    host.tick(3070, &st);
++    (void)drain_outbound(host);
++
++    // Verify 0x71 tiled Active Encoder Turn HUD packets (deferred >=60ms after HUD enter, all <= 256 bytes!)
 +    st.touched_knob = 1;
 +    st.touched_age_ms = 20;
 +    st.knobs[1].value = "48%";
 +    st.knobs[1].fill = 0.48f;
-+    host.tick(1300, &st);
++    host.tick(3100, &st);
++    auto hud_enter_out = drain_outbound(host);
++    check_packet_sizes(hud_enter_out, "hud_enter");
++    check(!has_sysex_cmd(hud_enter_out, "hw:2,0,2", 0x71), "E2E: deferred 0x71 on HUD enter (>=60ms)");
++
++    host.tick(3170, &st);
 +    auto hud_out = drain_outbound(host);
 +    check_packet_sizes(hud_out, "hud");
-+    check(has_sysex_cmd(hud_out, "hw:2,0,1", 0x71), "E2E: emitted tiled 0x71 RGB565 OLED HUD packets (<=256B)");
++    check(has_sysex_cmd(hud_out, "hw:2,0,2", 0x71), "E2E: emitted tiled 0x71 RGB565 OLED HUD packets (<=256B) after >=60ms");
 +
-+    // Switch dynamically to Slot 2 (PLUGIN) via 0x2D 00 01 01 -> OLED switches to plugin + 0x12 knob seeds!
++    // Dynamic 0x2D switch to Slot 1 (DAW) -> OLED switches to DAW Port (ownerType=0x02), then back to Slot 2 (PLUGIN) -> 0x12 seeds!
++    host.on_midi("hw:2,0,1", make_packet({0xF0, 0x47, 0x00, 0x5D, 0x2D, 0x00, 0x01, 0x00, 0xF7}));
++    host.tick(3250, &st);
++    auto daw_switch_out = drain_outbound(host);
++    check_packet_sizes(daw_switch_out, "daw_slot");
++    check(has_sysex_cmd(daw_switch_out, "hw:2,0,1", 0x1C), "E2E: 2D 00 01 00 switched OLED claim to DAW Port");
++
 +    host.on_midi("hw:2,0,2", make_packet({0xF0, 0x47, 0x00, 0x5D, 0x2D, 0x00, 0x01, 0x01, 0xF7}));
-+    host.tick(1500, &st);
++    host.tick(3350, &st);
 +    auto plugin_out = drain_outbound(host);
 +    check_packet_sizes(plugin_out, "plugin_slot");
-+    check(has_sysex_cmd(plugin_out, "hw:2,0,2", 0x1C), "E2E: 2D 00 01 01 switched OLED claim to Plugin Port");
-+    check(has_sysex_cmd(plugin_out, "hw:2,0,2", 0x12), "E2E: emitted 0x12 knob accumulator seeds in Plugin slot");
++    check(has_sysex_cmd(plugin_out, "hw:2,0,2", 0x1C), "E2E: 2D 00 01 01 switched OLED claim back to Plugin Port");
++    check(has_sysex_cmd(plugin_out, "hw:2,0,2", 0x12), "E2E: re-emitted 0x12 knob accumulator seeds on Plugin slot return");
 +
 +    // Advance clock past echo suppression (>150ms) and send absolute CC 24 on Plugin port -> knob_set!
 +    host.on_midi("hw:2,0,2", make_packet({0xB0, 24, 90}));
-+    host.tick(1800, &st);
++    host.tick(3600, &st);
 +    auto abs_acts = drain_actions(host);
 +    bool got_knob_set = std::any_of(abs_acts.begin(), abs_acts.end(), [](const Action& a) {
 +        return a.kind == Action::Kind::KnobSet && a.index == 0 && a.value == 90;
@@ -2898,13 +2934,13 @@ index 0000000..9c6312e
 +    check(got_knob_set, "E2E: Plugin absolute CC 24 -> knob_set(index=0, value=90)");
 +
 +    // Proactive heartbeat timer at +1500 ms
-+    host.tick(3400, &st);
++    host.tick(5200, &st);
 +    auto hb_out = drain_outbound(host);
 +    check_packet_sizes(hb_out, "heartbeat");
 +    check(has_sysex_cmd(hb_out, "hw:2,0,2", 0x19), "E2E: proactive 0x19 heartbeat fired via setInterval");
 +
 +    // Clean disconnect -> 0x1C release
-+    host.update_ports({}, 3500);
++    host.update_ports({}, 5300);
 +    auto bye_out = drain_outbound(host);
 +    check_packet_sizes(bye_out, "disconnect");
 +    bool released = false;

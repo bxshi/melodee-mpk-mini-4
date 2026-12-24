@@ -3,14 +3,20 @@
 /**
  * Akai MPK Mini IV (MK4) Controller Plugin for Melodee OS (api_version: 1, QuickJS ES2020)
  *
- * Implements the hardware-verified Akai MPK Mini IV protocol:
- *  - Universal Device Inquiry (F0 7E 7F 06 01 F7) -> devId & firmware version
- *  - OLED takeover (0x1C), heartbeat keepalive (0x19), menu preemption handling
- *  - 5-line Home View (0x14 format + 0x10 text, diff-cached)
- *  - Flicker-free Active Encoder Turn HUD with 0x71 RGB565 pixel-blitted 2x value + fill/bipolar bar
- *    (strictly tiled into 16x4 = 208-byte packets to stay <= 256-byte MidiPacket limit)
- *  - 8 endless encoders (CC 24..31): relative 2's-comp on DAW port, absolute + 0x12 pre-seeding on Plugin port
- *  - Full transport, navigation, push-encoder, Shift, Bank A/B (Page <-> Mixer layer)
+ * Implements the hardware-verified Akai MPK Mini IV protocol (FW v1.41–v1.43):
+ *  - Universal Device Inquiry (F0 7E 7F 06 01 F7 on sw_control) -> devId & firmware version
+ *  - Slot 2 (PLUGIN) auto-select (0x62 00 01 02) + Plugin Port OLED takeover (0x1C ownerType=0x01),
+ *    which suppresses the MK4's built-in knob popup so turning knobs never leaves ghost pixels!
+ *  - Dynamic 0x2D slot-change listener (seamlessly follows PLUGIN <-> DAW slot switches)
+ *  - Proactive + reactive 0x19 heartbeat, menu preemption handling (19 00 01 00 / 19 00 11),
+ *    and 500ms probeScreen() recovery while nativeUiOpen
+ *  - Clean 3-line 24px Home View (0x03/0x02) + blank 8px bottom strip (y=72..79)
+ *  - Ghost-free, flicker-free Knob Turn HUD: 3-line header/label/empty-row + deferred (>=60ms)
+ *    0x71 RGB565 2x value text (y=48..71) + 4px fill/bipolar bar (y=73..76), tiled in 16x4
+ *    (208-byte) packets to stay strictly <= 256 bytes
+ *  - 8 endless encoders (CC 24..31): absolute on Plugin port with 0x12 pre-seeding + echo
+ *    suppression, plus relative 2's-comp on DAW port
+ *  - Full transport (pulse-only 127 buttons), navigation, push-encoder, Shift, Bank A/B
  *  - Pad RGB LED feedback (Ch 7 Note-On 0x96, notes 36..51) & Tempo Sync (0x6C)
  */
 (function () {
@@ -19,14 +25,14 @@
   const OWNER_UUID = "MELODEE-MPK4-001"; // Exactly 16 ASCII bytes
   const MAX_PACKET_BYTES = 256;
 
-  // Layout constants for 0x14 / 0x10
-  const LAYOUT_FIVE_NORMAL = 0x00;
-  const LAYOUT_FIVE_INVERT = 0x01;
-  const ALIGN_LEFT = 0x00;
+  // 3-line 24px layout constants for 0x14 / 0x10 (y = 0..23, 24..47, 48..71; y = 72..79 is host strip)
+  const LAYOUT_THREE_NORMAL = 0x02;
+  const LAYOUT_THREE_HEADER = 0x03;
   const ALIGN_CENTER = 0x01;
 
-  // 0x71 HUD framebuffer geometry: bottom 32px strip (y = 48..79), 160x32
+  // 0x71 host framebuffer geometry: bottom 32px (y = 48..79), 160x32
   // Tiled in 16x4 blocks: 16 header/footer + 64 * 3 = 208 bytes (<= 256)
+  // Rows ty = 0..5 cover Line 2 value area (y = 48..71); rows ty = 6..7 cover bottom strip (y = 72..79)
   const OLED_W = 160;
   const HUD_Y = 48;
   const HUD_H = 32;
@@ -34,11 +40,14 @@
   const TILE_H = 4;
   const TILES_X = OLED_W / TILE_W; // 10
   const TILES_Y = HUD_H / TILE_H; // 8
+  const STRIP_TILE_Y0 = 6; // y = 48 + 6*4 = 72..79
 
   const ECHO_SUPPRESS_MS = 150;
   const DOUBLE_TAP_STOP_MS = 400;
   const HUD_BLIT_MIN_MS = 50; // ~20 Hz max blit rate
-  const TICK_MS = 100;
+  const DEFER_BLIT_MS = 60;   // Wait >=60ms after 0x1C claim or Line 2 rewrite before 0x71 blits
+  const PROBE_SCREEN_MS = 500;
+  const TICK_MS = 50;
 
   // ---------------------------------------------------------------------------
   // Configuration with safe defaults
@@ -46,9 +55,11 @@
   const rawCfg = (host && host.config && typeof host.config === "object") ? host.config : {};
   const cfg = {
     oledEnabled: rawCfg.oledEnabled !== false,
-    oledOwnerType: typeof rawCfg.oledOwnerType === "number" ? (rawCfg.oledOwnerType & 0x7f) : 2,
-    oledPort: typeof rawCfg.oledPort === "string" ? rawCfg.oledPort : "daw",
-    autoSelectDawSlot: rawCfg.autoSelectDawSlot !== false,
+    oledOwnerType: typeof rawCfg.oledOwnerType === "number" ? (rawCfg.oledOwnerType & 0x7f) : 1,
+    oledPort: typeof rawCfg.oledPort === "string" ? rawCfg.oledPort : "plugin",
+    autoSelectSlot: (typeof rawCfg.autoSelectSlot === "number")
+      ? rawCfg.autoSelectSlot
+      : ((rawCfg.autoSelectSlot === false || rawCfg.autoSelectPluginSlot === false) ? 0 : (rawCfg.autoSelectDawSlot === true ? 1 : 2)),
     oledHudMs: typeof rawCfg.oledHudMs === "number" ? Math.max(250, rawCfg.oledHudMs) : 1500,
     heartbeatMs: typeof rawCfg.heartbeatMs === "number" ? Math.max(500, rawCfg.heartbeatMs) : 1500,
     padLedsEnabled: rawCfg.padLedsEnabled !== false,
@@ -159,9 +170,11 @@
   let connected = false;
   let availablePorts = {};
   let devId = 0x00;
-  let currentOledPort = cfg.oledPort; // Dynamically switches "daw" <-> "plugin" on 0x2D
+  let currentOledPort = cfg.oledPort; // Dynamically follows "plugin" <-> "daw" on 0x2D
   let ownershipLocked = false;
   let nativeUiOpen = false;
+  let probing = false;
+  let lastProbeMs = 0;
   let tickTimerId = null;
   let lastHeartbeatMs = 0;
 
@@ -175,17 +188,21 @@
   const lastSeededVals = new Array(8).fill(-1);
   let lastSeedContextKey = "";
 
-  // Button press state tracking (so release matches the pressed control even if Shift changes)
+  // Button press state tracking (for momentary 127/0 controls)
   const pressedControlByCc = Object.create(null);
   let lastStopPressMs = -10000;
 
-  // OLED diff cache & HUD state
+  // OLED diff cache & deferred 0x71 host layer state
   let oledMode = "none"; // "none" | "home" | "hud"
-  const cachedLines = [null, null, null, null, null];
+  const cachedLines = [null, null, null];
   let hudKnobIndex = -1;
   let hudUntilMs = 0;
   let lastHudBlitMs = -10000;
+  let deferredHostDraw = false;
+  let deferredReadyMs = 0;
   let hudDirty = false;
+  let stripValid = false;
+  let stripBg565 = -1;
   const hudFb = new Uint16Array(OLED_W * HUD_H);
   const hudSentFb = new Uint16Array(OLED_W * HUD_H);
   let hudSentValid = false;
@@ -260,7 +277,6 @@
       }
     }
     if (dim) {
-      // Akai palette: +1 or +2 is typically a dimmer shade of the same hue
       return clamp(bestVel + 1, 1, 127);
     }
     return bestVel;
@@ -301,23 +317,28 @@
     return 0;
   }
 
+  // Layout 3 bold face fits ~11 chars across 160px; longer text falls back to Layout 2 to avoid marquee clipping
+  function headerLayoutFor(text) {
+    return text.length > 11 ? LAYOUT_THREE_NORMAL : LAYOUT_THREE_HEADER;
+  }
+
   // ---------------------------------------------------------------------------
   // MIDI / SysEx Transport Helpers
   // ---------------------------------------------------------------------------
   function activeOledPort() {
     if (availablePorts[currentOledPort]) return currentOledPort;
     if (availablePorts[cfg.oledPort]) return cfg.oledPort;
-    if (availablePorts.daw) return "daw";
     if (availablePorts.plugin) return "plugin";
+    if (availablePorts.daw) return "daw";
     return currentOledPort;
   }
 
   function activeOwnerType() {
     const port = activeOledPort();
-    if (port === "daw") return 0x02;
     if (port === "plugin") return 0x01;
+    if (port === "daw") return 0x02;
     if (port === "sw_control") return 0x03;
-    return cfg.oledOwnerType || 0x02;
+    return cfg.oledOwnerType || 0x01;
   }
 
   function switchActiveOledSlot(targetPort) {
@@ -326,6 +347,7 @@
     currentOledPort = targetPort;
     ownershipLocked = false;
     nativeUiOpen = false;
+    probing = false;
     invalidateOled();
     host.log("mpk4: hardware slot switched -> oledPort=" + currentOledPort + " (ownerType=" + activeOwnerType() + ")");
     if (cfg.oledEnabled) {
@@ -482,11 +504,16 @@
   }
 
   // ---------------------------------------------------------------------------
-  // OLED Ownership, Diff-Cached Line Writer & 0x71 HUD Renderer
+  // OLED Ownership, Diff-Cached 3-Line Writer & Deferred 0x71 Host Renderer
   // ---------------------------------------------------------------------------
   function invalidateOled() {
     oledMode = "none";
-    for (let i = 0; i < 5; i++) cachedLines[i] = null;
+    for (let i = 0; i < 3; i++) cachedLines[i] = null;
+    deferredHostDraw = false;
+    deferredReadyMs = 0;
+    hudDirty = false;
+    stripValid = false;
+    stripBg565 = -1;
     hudSentValid = false;
   }
 
@@ -506,6 +533,13 @@
     sendOled(makeOwnerSysEx(0x1c, 0x00));
     ownershipLocked = false;
     invalidateOled();
+  }
+
+  function probeScreen() {
+    if (!cfg.oledEnabled || !connected) return;
+    probing = true;
+    lastProbeMs = host.nowMs();
+    sendOled(makeOwnerSysEx(0x1c, activeOwnerType()));
   }
 
   function sendKeepalive() {
@@ -536,82 +570,117 @@
   function buildTheme(st) {
     const accent = parseColor(st && st.trackColor, { r: 61, g: 139, b: 255 });
     const recColor = { r: 224, g: 24, b: 56 };
-    const playColor = { r: 24, g: 196, b: 96 };
     const black = { r: 0, g: 0, b: 0 };
     const white = { r: 255, g: 255, b: 255 };
 
     const headerBg = (st && st.recording) ? recColor : accent;
     const headerFg = colorLuma(headerBg) > 140 ? black : white;
-    const bodyBg = mixColor(black, accent, 0.08);
-    const subBg = mixColor(black, accent, 0.16);
-    const labelFg = white;
-    const mutedFg = mixColor({ r: 168, g: 176, b: 192 }, accent, 0.25);
-    const valueFg = mixColor(accent, white, 0.45);
-    const barTrack = mixColor(bodyBg, accent, 0.22);
+    const bodyBg = mixColor(black, accent, 0.07);
+    const labelFg = mixColor(white, accent, 0.12);
+    const mutedFg = mixColor({ r: 150, g: 156, b: 168 }, accent, 0.25);
+    const valueFg = mixColor(accent, white, 0.40);
+    const barTrack = mixColor(bodyBg, accent, 0.20);
 
-    return { accent, recColor, playColor, headerBg, headerFg, bodyBg, subBg, labelFg, mutedFg, valueFg, barTrack };
+    return { accent, recColor, headerBg, headerFg, bodyBg, labelFg, mutedFg, valueFg, barTrack };
   }
 
-  function formatKnobLegend(knobs, startIdx) {
-    const parts = [];
-    for (let i = 0; i < 4; i++) {
-      const idx = startIdx + i;
-      const k = (knobs && knobs[idx]) ? knobs[idx] : null;
-      const raw = k ? (k.shortLabel || k.label || "--") : "--";
-      const lbl = sanitizeAscii(raw, 4).trim().toUpperCase() || "--";
-      parts.push((idx + 1) + ":" + lbl);
+  function blitTileRows(tyStart, tyEnd, forceAll) {
+    for (let ty = tyStart; ty < tyEnd; ty++) {
+      for (let tx = 0; tx < TILES_X; tx++) {
+        let dirty = forceAll || !hudSentValid;
+        if (!dirty) {
+          const x = tx * TILE_W;
+          const fbY0 = ty * TILE_H;
+          for (let j = 0; j < TILE_H && !dirty; j++) {
+            const rowOff = (fbY0 + j) * OLED_W + x;
+            for (let i = 0; i < TILE_W; i++) {
+              if (hudFb[rowOff + i] !== hudSentFb[rowOff + i]) {
+                dirty = true;
+                break;
+              }
+            }
+          }
+        }
+        if (dirty) {
+          sendOled(makeTileBlitSysEx(tx, ty));
+          const x = tx * TILE_W;
+          const fbY0 = ty * TILE_H;
+          for (let j = 0; j < TILE_H; j++) {
+            const rowOff = (fbY0 + j) * OLED_W + x;
+            for (let i = 0; i < TILE_W; i++) {
+              hudSentFb[rowOff + i] = hudFb[rowOff + i];
+            }
+          }
+        }
+      }
     }
-    return parts.join(" ");
   }
 
-  function renderHomeView(st, force) {
+  function paintBottomStrip(bg565, force) {
+    const startOff = STRIP_TILE_Y0 * TILE_H * OLED_W;
+    hudFb.fill(bg565, startOff, OLED_W * HUD_H);
+    blitTileRows(STRIP_TILE_Y0, TILES_Y, force || !stripValid);
+    stripBg565 = bg565;
+    stripValid = true;
+  }
+
+  // Clean 3-line 24px Home View + blank 8px bottom strip (y = 72..79)
+  function renderHomeView(st, force, justClaimed) {
     const theme = buildTheme(st);
     const trackNum = (st && typeof st.trackIndex === "number") ? (st.trackIndex + 1) : 1;
-    const trackName = sanitizeAscii((st && st.trackName) || "TRACK", 9).toUpperCase();
+    const trackName = sanitizeAscii((st && st.trackName) || "TRACK", 11).toUpperCase();
     const bpmStr = (st && typeof st.bpm === "number") ? String(Math.round(st.bpm)) : "120";
-    const transportTag = (st && st.recording) ? "REC" : ((st && st.playing) ? "PLAY" : "STOP");
 
-    // Line 0: Track-tinted header
-    const line0 = "T" + trackNum + " " + trackName + " " + transportTag + " " + bpmStr;
+    // Line 0: Track banner (bold Layout 3 if <= 11 chars)
+    const line0 = "T" + trackNum + " " + trackName;
 
-    // Line 1: Active Layer + Page/Stage + Shift indicator
+    // Line 1: Layer + Page/Stage (concise)
     const layerTag = (knobLayer === "mixer") ? "MIXER" : "PAGE";
-    const bankTag = (st && st.padBank) ? String(st.padBank).toUpperCase() : "A";
-    const pageTag = sanitizeAscii((st && (st.pageName || st.stageName)) || "MAIN", 11).toUpperCase();
-    const shiftTag = shiftHeld ? " [SHF]" : "";
-    const line1 = layerTag + " " + bankTag + " | " + pageTag + shiftTag;
+    const pageTag = sanitizeAscii((st && (st.pageName || st.stageName)) || "MAIN", 9).toUpperCase();
+    const line1 = shiftHeld ? (layerTag + " | SHF") : (layerTag + " | " + pageTag);
 
-    // Lines 2 & 3: Knobs 1..4 and 5..8 short legend
-    const knobs = (st && Array.isArray(st.knobs)) ? st.knobs : [];
-    const line2 = formatKnobLegend(knobs, 0);
-    const line3 = formatKnobLegend(knobs, 4);
-
-    // Line 4: Quick status / transport bar
-    let line4;
+    // Line 2: Transport + BPM
+    let line2;
     if (shiftHeld) {
-      line4 = "SHF: FINE | -/+ UNDO/REDO";
+      line2 = "FINE | QNTZ";
+    } else if (st && st.recording) {
+      line2 = "* REC  " + bpmStr;
+    } else if (st && st.playing) {
+      line2 = "> PLAY " + bpmStr;
     } else {
-      const pSym = (st && st.playing) ? "> PLAY" : "|| STOP";
-      const rSym = (st && st.recording) ? " *REC" : "";
-      line4 = pSym + rSym + "  BPM " + bpmStr;
+      line2 = "STOP   " + bpmStr;
     }
 
-    const entering = force || oledMode !== "home";
-    writeLineIfChanged(0, line0, ALIGN_LEFT, theme.headerFg, theme.headerBg, LAYOUT_FIVE_NORMAL, entering);
-    writeLineIfChanged(1, line1, ALIGN_LEFT, theme.accent, theme.subBg, LAYOUT_FIVE_NORMAL, entering);
-    writeLineIfChanged(2, line2, ALIGN_LEFT, theme.labelFg, theme.bodyBg, LAYOUT_FIVE_NORMAL, entering);
-    writeLineIfChanged(3, line3, ALIGN_LEFT, theme.labelFg, theme.bodyBg, LAYOUT_FIVE_NORMAL, entering);
-    writeLineIfChanged(4, line4, ALIGN_LEFT, (st && st.recording) ? theme.recColor : theme.mutedFg, theme.subBg, LAYOUT_FIVE_NORMAL, entering);
+    const fresh = force || oledMode === "none";
+    const fromHud = oledMode === "hud";
+    writeLineIfChanged(0, line0, ALIGN_CENTER, theme.headerFg, theme.headerBg, headerLayoutFor(line0), fresh);
+    writeLineIfChanged(1, line1, ALIGN_CENTER, theme.mutedFg, theme.bodyBg, LAYOUT_THREE_NORMAL, fresh);
+    const line2Written = writeLineIfChanged(2, line2, ALIGN_CENTER, (st && st.recording) ? theme.recColor : theme.accent, theme.bodyBg, LAYOUT_THREE_NORMAL, fresh || fromHud);
 
     oledMode = "home";
     hudSentValid = false;
+
+    const bg565 = toRgb565(theme.bodyBg);
+    const now = host.nowMs();
+    if (justClaimed || fromHud || line2Written) {
+      // Defer bottom-strip 0x71 paint >=60ms until MK4 finishes applying 0x1C / Line 2 repaint
+      deferredHostDraw = true;
+      deferredReadyMs = now + DEFER_BLIT_MS;
+      stripValid = false;
+      return;
+    }
+
+    if (!stripValid || stripBg565 !== bg565) {
+      if (deferredHostDraw && now < deferredReadyMs) return;
+      paintBottomStrip(bg565, !stripValid);
+      deferredHostDraw = false;
+    }
   }
 
   // Draws 2x scaled 5x7 ASCII text into hudFb (160x32)
   function drawHudText2x(text, yTop, fg565) {
     const upper = sanitizeAscii(text, 13).toUpperCase();
-    const charW = 10; // 5 * 2
-    const step = 12;  // 10 + 2px spacing
+    const step = 12; // 10px glyph + 2px spacing
     const totalW = upper.length > 0 ? (upper.length * step - 2) : 0;
     let x0 = Math.floor((OLED_W - totalW) / 2);
 
@@ -654,66 +723,11 @@
     }
   }
 
-  function blitChangedHudTiles(forceAll) {
-    for (let ty = 0; ty < TILES_Y; ty++) {
-      for (let tx = 0; tx < TILES_X; tx++) {
-        let dirty = forceAll || !hudSentValid;
-        if (!dirty) {
-          const x = tx * TILE_W;
-          const fbY0 = ty * TILE_H;
-          for (let j = 0; j < TILE_H && !dirty; j++) {
-            const rowOff = (fbY0 + j) * OLED_W + x;
-            for (let i = 0; i < TILE_W; i++) {
-              if (hudFb[rowOff + i] !== hudSentFb[rowOff + i]) {
-                dirty = true;
-                break;
-              }
-            }
-          }
-        }
-        if (dirty) {
-          sendOled(makeTileBlitSysEx(tx, ty));
-          const x = tx * TILE_W;
-          const fbY0 = ty * TILE_H;
-          for (let j = 0; j < TILE_H; j++) {
-            const rowOff = (fbY0 + j) * OLED_W + x;
-            for (let i = 0; i < TILE_W; i++) {
-              hudSentFb[rowOff + i] = hudFb[rowOff + i];
-            }
-          }
-        }
-      }
-    }
-    hudSentValid = true;
-  }
-
-  function renderKnobHud(st, knobIdx, force) {
+  function flushKnobHudPixels(st, knobIdx, forceAll) {
     const theme = buildTheme(st);
     const knobs = (st && Array.isArray(st.knobs)) ? st.knobs : [];
     const k = knobs[knobIdx] || { index: knobIdx, label: "KNOB " + (knobIdx + 1), value: "", fill: 0, bipolar: false };
 
-    const trackNum = (st && typeof st.trackIndex === "number") ? (st.trackIndex + 1) : 1;
-    const layerSlot = (knobLayer === "mixer") ? "MIX" : (shiftHeld ? "FINE" : "PAGE");
-    const line0 = "T" + trackNum + " | K" + (knobIdx + 1) + " (" + layerSlot + ")";
-    const line1 = sanitizeAscii(k.label || ("KNOB " + (knobIdx + 1)), 22).toUpperCase();
-    const line2 = sanitizeAscii((st && st.pageName) ? st.pageName : "", 22).toUpperCase();
-
-    const entering = force || oledMode !== "hud";
-    writeLineIfChanged(0, line0, ALIGN_LEFT, theme.headerFg, theme.headerBg, LAYOUT_FIVE_NORMAL, entering);
-    writeLineIfChanged(1, line1, ALIGN_CENTER, theme.labelFg, theme.bodyBg, LAYOUT_FIVE_NORMAL, entering);
-    writeLineIfChanged(2, line2, ALIGN_CENTER, theme.mutedFg, theme.bodyBg, LAYOUT_FIVE_NORMAL, entering);
-    // Lines 3..4 (y=48..79) are owned exclusively by 0x71 pixel blits
-    cachedLines[3] = null;
-    cachedLines[4] = null;
-
-    const now = host.nowMs();
-    if (!entering && (now - lastHudBlitMs) < HUD_BLIT_MIN_MS) {
-      hudDirty = true;
-      oledMode = "hud";
-      return;
-    }
-
-    // Compose 160x32 bottom strip into hudFb
     const bg565 = toRgb565(theme.bodyBg);
     const fg565 = toRgb565(theme.valueFg);
     const accent565 = toRgb565(theme.accent);
@@ -722,17 +736,17 @@
 
     hudFb.fill(bg565);
 
-    // Big 2x value text in y=2..15
+    // Big 2x value text centered in Line 2 region (y = 0..23 -> screen y = 48..71)
     const valStr = (k.value != null && String(k.value).length > 0)
       ? String(k.value)
       : (Math.round(clamp(typeof k.fill === "number" ? k.fill : 0, 0, 1) * 100) + "%");
-    drawHudText2x(valStr, 2, fg565);
+    drawHudText2x(valStr, 5, fg565);
 
-    // Horizontal progress bar at x=8..151 (w=144), y=21..26 (h=6)
+    // Crisp 4px horizontal progress/bipolar bar in bottom strip (y = 25..28 -> screen y = 73..76)
     const barX = 8;
     const barW = 144;
-    const barY = 21;
-    const barH = 6;
+    const barY = 25;
+    const barH = 4;
     fillHudRect(barX, barY, barW, barH, track565);
 
     let norm = (typeof k.fill === "number" && isFinite(k.fill)) ? k.fill : 0;
@@ -749,7 +763,6 @@
       } else {
         fillHudRect(pos, barY, Math.max(1, mid - pos), barH, accent565);
       }
-      // Center tick
       fillHudRect(mid - 1, barY - 1, 2, barH + 2, cap565);
       fillHudRect(clamp(pos - 1, barX, barX + barW - 2), barY, 2, barH, cap565);
     } else {
@@ -760,15 +773,62 @@
       }
     }
 
-    blitChangedHudTiles(entering);
-    lastHudBlitMs = now;
+    blitTileRows(0, TILES_Y, forceAll);
+    hudSentValid = true;
+    stripValid = true;
+    stripBg565 = bg565;
+    lastHudBlitMs = host.nowMs();
+    deferredHostDraw = false;
     hudDirty = false;
+  }
+
+  // Ghost-free 3-line Knob Turn HUD (matching MpkMiniMk4Display::showKnobHud)
+  function renderKnobHud(st, knobIdx, force, justClaimed) {
+    const theme = buildTheme(st);
+    const knobs = (st && Array.isArray(st.knobs)) ? st.knobs : [];
+    const k = knobs[knobIdx] || { index: knobIdx, label: "KNOB " + (knobIdx + 1), value: "", fill: 0, bipolar: false };
+
+    const trackNum = (st && typeof st.trackIndex === "number") ? (st.trackIndex + 1) : 1;
+    const suffix = (knobLayer === "mixer") ? " MIX" : (shiftHeld ? " FINE" : "");
+    const line0 = "T" + trackNum + "  K" + (knobIdx + 1) + suffix;
+    const line1 = sanitizeAscii(k.label || ("KNOB " + (knobIdx + 1)), 16).toUpperCase();
+
+    const entering = force || oledMode !== "hud";
+    writeLineIfChanged(0, line0, ALIGN_CENTER, theme.accent, theme.bodyBg, headerLayoutFor(line0), entering);
+    writeLineIfChanged(1, line1, ALIGN_CENTER, theme.labelFg, theme.bodyBg, LAYOUT_THREE_NORMAL, entering);
+    // Line 2 stays empty: MK4 clears y=48..71 to bodyBg once, host draws 2x value on top via 0x71
+    const line2Reset = writeLineIfChanged(2, "", ALIGN_CENTER, theme.valueFg, theme.bodyBg, LAYOUT_THREE_NORMAL, entering);
     oledMode = "hud";
+
+    const now = host.nowMs();
+    if (justClaimed || line2Reset) {
+      // Defer 0x71 pixel blits >=60ms so the MK4's async claim/Line 2 repaint never wipes them
+      deferredHostDraw = true;
+      deferredReadyMs = now + DEFER_BLIT_MS;
+      hudDirty = true;
+      hudSentValid = false;
+      lastHudBlitMs = now;
+      return;
+    }
+
+    if (deferredHostDraw && now < deferredReadyMs) {
+      hudDirty = true;
+      return;
+    }
+
+    if ((now - lastHudBlitMs) < HUD_BLIT_MIN_MS && !deferredHostDraw) {
+      hudDirty = true;
+      return;
+    }
+
+    flushKnobHudPixels(st, knobIdx, deferredHostDraw);
   }
 
   function renderOled(force) {
     if (!cfg.oledEnabled || !connected || nativeUiOpen) return;
+    const wasLocked = ownershipLocked;
     if (!claimOled()) return;
+    const justClaimed = !wasLocked;
 
     const now = host.nowMs();
     const st = lastState;
@@ -783,11 +843,11 @@
     }
 
     if (hudKnobIndex >= 0 && now < hudUntilMs) {
-      renderKnobHud(st, hudKnobIndex, force);
+      renderKnobHud(st, hudKnobIndex, force, justClaimed);
     } else {
       hudKnobIndex = -1;
       hudDirty = false;
-      renderHomeView(st, force);
+      renderHomeView(st, force, justClaimed);
     }
   }
 
@@ -803,7 +863,6 @@
 
     lastSeedContextKey = ctxKey;
     for (let k = 0; k < 8; k++) {
-      // Do not clobber a knob the user is actively turning
       if ((now - lastKnobDawMs[k]) < ECHO_SUPPRESS_MS) continue;
       const item = st.knobs[k];
       if (!item || typeof item.fill !== "number" || !isFinite(item.fill)) continue;
@@ -851,7 +910,7 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Incoming SysEx Handling (Identity Reply + 0x19 Heartbeat / Menu Preemption)
+  // Incoming SysEx Handling (Identity Reply + 0x2D Slot + 0x19 Heartbeat/Menu)
   // ---------------------------------------------------------------------------
   function handleSysEx(bytes) {
     const len = bytes.length;
@@ -860,7 +919,6 @@
     // Universal Device Inquiry Reply: F0 7E <devId> 06 02 47 5D ... F7
     if (len >= 15 && bytes[1] === 0x7e && bytes[3] === 0x06 && bytes[4] === 0x02) {
       if (bytes[5] === AKAI_MFG && bytes[6] === MPK4_MODEL) {
-        // FW v1.43 replies with byte[2]=0x7F (broadcast) and byte[13]=sysexId (0x00)
         const replyDev = bytes[2] & 0x7f;
         devId = (replyDev === 0x7f) ? (bytes[13] & 0x7f) : replyDev;
         const fwMaj = bytes[9] * 10 + bytes[10];
@@ -889,14 +947,17 @@
       // Heartbeat ping: F0 47 <dev> 5D 19 00 00 F7
       if (len === 8 && bytes[5] === 0x00 && bytes[6] === 0x00) {
         nativeUiOpen = false;
+        probing = false;
         sendKeepalive();
         return;
       }
       // Native menu preemption: F0 47 <dev> 5D 19 00 01 00 F7
       if (len === 9 && bytes[5] === 0x00 && bytes[6] === 0x01 && bytes[7] === 0x00) {
-        if (ownershipLocked) {
+        if (ownershipLocked || probing) {
           nativeUiOpen = true;
           ownershipLocked = false;
+          probing = false;
+          lastProbeMs = host.nowMs();
           invalidateOled();
         }
         return;
@@ -906,9 +967,11 @@
         if (nativeUiOpen) {
           nativeUiOpen = false;
           ownershipLocked = true;
+          probing = false;
           invalidateOled();
           renderOled(true);
         }
+        probing = false;
         return;
       }
     }
@@ -929,7 +992,6 @@
   }
 
   // Hardware-verified on FW v1.43: transport/undo/loop buttons emit pulse-only 127 (no 0 release).
-  // Emit down:true followed immediately by down:false so Melodee Shell never sees a stuck button.
   function pulsePress(control, down) {
     if (!down) return;
     host.action("press", { control: control, down: true });
@@ -940,7 +1002,7 @@
     const now = host.nowMs();
     const down = val >= 64;
 
-    // 8 Endless Encoders (CC 24..31): relative 2's-complement
+    // 8 Endless Encoders (CC 24..31): relative 2's-complement (when in DAW slot)
     if (cc >= cfg.knobBaseCc && cc < cfg.knobBaseCc + 8) {
       const index = cc - cfg.knobBaseCc;
       const delta = decodeRel2s(val);
@@ -1081,25 +1143,44 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Periodic Timer (Heartbeat + HUD Timeout / Deferred Blit Flush)
+  // Periodic Timer (Heartbeat + Menu Probe + Deferred 0x71 Flush + HUD Timeout)
   // ---------------------------------------------------------------------------
   function onTick() {
     if (!connected) return;
     const now = host.nowMs();
+
+    // Probe native menu close every 500ms if preempted
+    if (cfg.oledEnabled && nativeUiOpen && (now - lastProbeMs) >= PROBE_SCREEN_MS) {
+      probeScreen();
+      return;
+    }
 
     // Proactive 0x19 OLED keepalive heartbeat
     if (cfg.oledEnabled && ownershipLocked && !nativeUiOpen && (now - lastHeartbeatMs) >= cfg.heartbeatMs) {
       sendKeepalive();
     }
 
-    // Flush throttled HUD blit or exit expired HUD back to Home View
-    if (cfg.oledEnabled && !nativeUiOpen && oledMode === "hud") {
+    if (!cfg.oledEnabled || nativeUiOpen) return;
+
+    // Flush deferred bottom strip in Home View
+    if (oledMode === "home" && deferredHostDraw && now >= deferredReadyMs) {
+      const theme = buildTheme(lastState);
+      paintBottomStrip(toRgb565(theme.bodyBg), true);
+      deferredHostDraw = false;
+      return;
+    }
+
+    // Flush deferred/throttled HUD 0x71 blits or exit expired HUD back to Home View
+    if (oledMode === "hud") {
       if (hudKnobIndex < 0 || now >= hudUntilMs) {
         hudKnobIndex = -1;
         hudDirty = false;
-        renderHomeView(lastState, true);
-      } else if (hudDirty && (now - lastHudBlitMs) >= HUD_BLIT_MIN_MS) {
-        renderKnobHud(lastState, hudKnobIndex, false);
+        deferredHostDraw = false;
+        renderHomeView(lastState, false, false);
+      } else if (deferredHostDraw && now >= deferredReadyMs) {
+        flushKnobHudPixels(lastState, hudKnobIndex, true);
+      } else if (!deferredHostDraw && hudDirty && (now - lastHudBlitMs) >= HUD_BLIT_MIN_MS) {
+        flushKnobHudPixels(lastState, hudKnobIndex, false);
       }
     }
   }
@@ -1114,6 +1195,7 @@
     currentOledPort = cfg.oledPort;
     ownershipLocked = false;
     nativeUiOpen = false;
+    probing = false;
     shiftHeld = false;
     knobLayer = "page";
     lastSentBpm = -1;
@@ -1129,10 +1211,9 @@
       sendOled(makeDeviceInquiry());
     }
 
-    // 2. Auto-select Slot 1 (DAW) via 0x62 so encoders are true relative (mode=1) & DAW Port owns OLED
-    if (cfg.autoSelectDawSlot) {
-      const targetSlot = activeOledPort() === "plugin" ? 0x02 : 0x01;
-      sendOled(makeSelectSlotSysEx(targetSlot));
+    // 2. Auto-select hardware slot via 0x62 (default 2=PLUGIN so 0x1C(0x01) suppresses MK4's knob popup)
+    if (cfg.autoSelectSlot === 1 || cfg.autoSelectSlot === 2) {
+      sendOled(makeSelectSlotSysEx(cfg.autoSelectSlot));
     }
 
     // 3. Claim OLED immediately and render initial state
@@ -1141,7 +1222,7 @@
       if (lastState) renderOled(true);
     }
 
-    // 4. Start periodic tick for 0x19 heartbeat and HUD timeout
+    // 4. Start periodic tick for 0x19 heartbeat, deferred 0x71 blits, menu probe & HUD timeout
     if (tickTimerId !== null) {
       host.clearInterval(tickTimerId);
     }
@@ -1159,6 +1240,7 @@
     connected = false;
     availablePorts = {};
     nativeUiOpen = false;
+    probing = false;
     shiftHeld = false;
     lastSentBpm = -1;
     lastSeedContextKey = "";
@@ -1170,7 +1252,7 @@
   host.onMidi("*", function (bytes, role) {
     if (!connected || !bytes || bytes.length === 0) return;
 
-    // SysEx on any port (Identity Reply, 0x19 heartbeat / menu preemption)
+    // SysEx on any port (Identity Reply, 0x2D slot switch, 0x19 heartbeat / menu preemption)
     if (bytes[0] === 0xf0) {
       handleSysEx(bytes);
       return;

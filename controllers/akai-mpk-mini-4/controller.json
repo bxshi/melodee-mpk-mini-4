@@ -24,9 +24,9 @@
   "consume_ports": ["daw", "plugin", "sw_control"],
   "config": {
     "oledEnabled": true,
-    "oledOwnerType": 2,
-    "oledPort": "daw",
-    "autoSelectDawSlot": true,
+    "oledOwnerType": 1,
+    "oledPort": "plugin",
+    "autoSelectSlot": 2,
     "oledHudMs": 1500,
     "heartbeatMs": 1500,
     "padLedsEnabled": true,
