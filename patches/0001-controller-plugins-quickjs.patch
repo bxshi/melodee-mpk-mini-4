@@ -1,4 +1,4 @@
-From aa144f09ce45e672b26bc7279eb56fa349e44a83 Mon Sep 17 00:00:00 2001
+From 4bc8a8ee377b3cbd021ae89f4cbc32760b7d20d1 Mon Sep 17 00:00:00 2001
 From: Dash Shi <baoxu.shi@gmail.com>
 Date: Wed, 23 Dec 2026 19:55:57 -0800
 Subject: [PATCH] Add Melodee/Controllers QuickJS external controller plugin
@@ -6,7 +6,7 @@ Subject: [PATCH] Add Melodee/Controllers QuickJS external controller plugin
 
 ---
  Makefile                                      |    1 +
- src/melodee/controllers/controller_bridge.cpp |  390 ++++++
+ src/melodee/controllers/controller_bridge.cpp |  430 +++++++
  src/melodee/controllers/controller_bridge.h   |   77 ++
  src/melodee/controllers/controller_host.cpp   | 1079 +++++++++++++++++
  src/melodee/controllers/controller_host.h     |  211 ++++
@@ -21,9 +21,9 @@ Subject: [PATCH] Add Melodee/Controllers QuickJS external controller plugin
  src/melodee/shell/shell.cpp                   |    8 +
  src/melodee/shell/shell.h                     |    6 +
  src/melodee/shell/ui_state.h                  |    7 +
- tests/controllers.cpp                         |  494 ++++++++
+ tests/controllers.cpp                         |  523 ++++++++
  tests/test_controllers.py                     |   78 ++
- 18 files changed, 2449 insertions(+), 3 deletions(-)
+ 18 files changed, 2518 insertions(+), 3 deletions(-)
  create mode 100644 src/melodee/controllers/controller_bridge.cpp
  create mode 100644 src/melodee/controllers/controller_bridge.h
  create mode 100644 src/melodee/controllers/controller_host.cpp
@@ -45,10 +45,10 @@ index 81544f1..602a6c9 100644
  # A module's fork() (src/melodee/schwung/module_fork.h): Melodee's, which a module's library finds before the C
 diff --git a/src/melodee/controllers/controller_bridge.cpp b/src/melodee/controllers/controller_bridge.cpp
 new file mode 100644
-index 0000000..be26292
+index 0000000..a24c6c5
 --- /dev/null
 +++ b/src/melodee/controllers/controller_bridge.cpp
-@@ -0,0 +1,390 @@
+@@ -0,0 +1,430 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 +#include "melodee/controllers/controller_bridge.h"
@@ -56,11 +56,13 @@ index 0000000..be26292
 +#include "melodee/engine/command.h"
 +#include "melodee/move_screens/common.h"
 +#include "melodee/pages/common.h"
++#include "melodee/shell/app_profile.h"
 +#include "melodee/shell/bindings.h"
 +#include "melodee/shell/card_access.h"
 +#include "melodee/shell/context.h"
 +#include "melodee/shell/fader_job.h"
 +#include "melodee/shell/menu.h"
++#include "melodee/shell/project_store.h"
 +#include "melodee/shell/shell.h"
 +#include "melodee/shell/snapshot.h"
 +#include "melodee/ui/icon.h"
@@ -422,8 +424,46 @@ index 0000000..be26292
 +        else if (ctl == "minus") send_button(shell, SurfaceButton::Minus, a.down, now_ms);
 +        else if (ctl == "plus") send_button(shell, SurfaceButton::Plus, a.down, now_ms);
 +        else if (ctl == "play") send_button(shell, SurfaceButton::Play, a.down, now_ms);
++        else if (ctl == "play_continue") {
++            if (a.down) shell.console(now_ms, [](Context& c) { if (c.ui.shift) c.ui.shift_used = true; c.play_continue(); });
++        }
 +        else if (ctl == "stop") send_button(shell, SurfaceButton::Stop, a.down, now_ms);
-+        else if (ctl == "record" || ctl == "overdub") send_button(shell, SurfaceButton::SeqRecord, a.down, now_ms);
++        else if (ctl == "record") send_button(shell, SurfaceButton::SeqRecord, a.down, now_ms);
++        else if (ctl == "sample_record" || ctl == "overdub") send_button(shell, SurfaceButton::SampleRecord, a.down, now_ms);
++        else if (ctl == "quantize") {
++            if (a.down) shell.console(now_ms, [](Context& c) { if (c.ui.shift) c.ui.shift_used = true; c.time_correct(); });
++        }
++        else if (ctl == "rec_quantize") {
++            if (a.down) {
++                shell.console(now_ms, [](Context& c) {
++                    if (c.ui.shift) c.ui.shift_used = true;
++                    auto& settings = c.ui.settings;
++                    settings.rec_quantize = !settings.rec_quantize;
++                    const std::string said = std::string("Rec Quantize") + (settings.rec_quantize ? " on" : " off");
++                    c.notice(ui::Icon::Magnet, said, said);
++                    if (c.store) c.store->save_settings(settings.text());
++                    if (stock_sequencer()) {
++                        c.project.stock_seq.on = true;
++                        c.project.stock_seq.rec_quantize = settings.rec_quantize;
++                        c.dirty = true;
++                    }
++                });
++            }
++        }
++        else if (ctl == "capture") {
++            if (a.down) shell.console(now_ms, [](Context& c) { if (c.ui.shift) c.ui.shift_used = true; c.capture(); });
++        }
++        else if (ctl == "metronome") {
++            if (a.down) {
++                shell.console(now_ms, [](Context& c) {
++                    if (c.ui.shift) c.ui.shift_used = true;
++                    c.set_click((c.ui.settings.click + 1u) % 3u);
++                    static const char* const modes[] {"Metronome off", "Metronome on", "Metronome on rec"};
++                    static const char* const stock[] {"Metronome off", "Metronome on", "Metronome: rec"};
++                    c.notice(ui::Icon::Metro, modes[c.ui.settings.click % 3u], stock[c.ui.settings.click % 3u]);
++                });
++            }
++        }
 +        else if (ctl == "loop") send_button(shell, SurfaceButton::Loop, a.down, now_ms);
 +        else if (ctl == "tap_tempo") send_button(shell, SurfaceButton::TapTempo, a.down, now_ms);
 +        else if (ctl == "bank_next") send_button(shell, SurfaceButton::PadBank, a.down, now_ms);
@@ -2174,10 +2214,10 @@ index caf7bd6..8007fd6 100644
      uint8_t record_row = 0;
 diff --git a/tests/controllers.cpp b/tests/controllers.cpp
 new file mode 100644
-index 0000000..109479e
+index 0000000..c866161
 --- /dev/null
 +++ b/tests/controllers.cpp
-@@ -0,0 +1,494 @@
+@@ -0,0 +1,523 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 +// Host unit tests + real Akai MPK Mini IV driver.js E2E test for
@@ -2597,6 +2637,35 @@ index 0000000..109479e
 +
 +    auto mpk_notices = drain_notices(host);
 +    check(!mpk_notices.empty(), "E2E: BANK A/B toggled layer and flashed notice");
++
++    // Verify CC 78 (unshifted) -> sample_record, and SHIFT + CC 77/78/82/76 -> quantize/rec_quantize/metronome/play_continue
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 78, 127})); // Overdub button -> sample_record
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 17, 127})); // SHIFT held
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 77, 127})); // SHIFT + Record -> quantize (NOT record!)
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 78, 127})); // SHIFT + Overdub -> rec_quantize
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 82, 127})); // SHIFT + Tap Tempo -> metronome
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 82, 0}));   // Tap Tempo release
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 76, 127})); // SHIFT + Play/Stop -> play_continue
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 17, 0}));   // SHIFT released
++    host.tick(1250, &st);
++
++    auto shift_acts = drain_actions(host);
++    bool got_sample_rec = false, got_quantize = false, got_bad_rec = false;
++    bool got_rec_quant = false, got_metro = false, got_play_cont = false;
++    for (const auto& a : shift_acts) {
++        if (a.kind != Action::Kind::Press || !a.down) continue;
++        if (a.control == "sample_record") got_sample_rec = true;
++        if (a.control == "quantize") got_quantize = true;
++        if (a.control == "record") got_bad_rec = true;
++        if (a.control == "rec_quantize") got_rec_quant = true;
++        if (a.control == "metronome") got_metro = true;
++        if (a.control == "play_continue") got_play_cont = true;
++    }
++    check(got_sample_rec, "E2E: CC 78 (unshifted) -> press(sample_record)");
++    check(got_quantize && !got_bad_rec, "E2E: SHIFT + CC 77 -> press(quantize) and NOT record");
++    check(got_rec_quant, "E2E: SHIFT + CC 78 -> press(rec_quantize)");
++    check(got_metro, "E2E: SHIFT + CC 82 -> press(metronome)");
++    check(got_play_cont, "E2E: SHIFT + CC 76 -> press(play_continue)");
 +
 +    // Verify 0x71 tiled Active Encoder Turn HUD packets (all <= 256 bytes!)
 +    st.touched_knob = 1;

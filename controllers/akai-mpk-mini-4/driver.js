@@ -65,6 +65,8 @@
     playCc: typeof rawCfg.playCc === "number" ? rawCfg.playCc : 76,
     recordCc: typeof rawCfg.recordCc === "number" ? rawCfg.recordCc : 77,
     overdubCc: typeof rawCfg.overdubCc === "number" ? rawCfg.overdubCc : 78,
+    overdubAction: typeof rawCfg.overdubAction === "string" ? rawCfg.overdubAction : "sample_record",
+    overdubShiftAction: typeof rawCfg.overdubShiftAction === "string" ? rawCfg.overdubShiftAction : "rec_quantize",
     tapTempoCc: typeof rawCfg.tapTempoCc === "number" ? rawCfg.tapTempoCc : 82,
     knobBaseCc: typeof rawCfg.knobBaseCc === "number" ? rawCfg.knobBaseCc : 24
   };
@@ -1005,33 +1007,37 @@
       return;
     }
 
-    // PLAY/STOP (CC 76, pulse-only 127): play/stop toggle; double-tap Stop = panic
+    // PLAY/STOP (CC 76, pulse-only 127): play/stop toggle; double-tap Stop = panic; Shift = play_continue
     if (cc === cfg.playCc) {
       if (down) {
-        const isPlaying = !!(lastState && lastState.playing);
-        if (isPlaying && !shiftHeld) {
-          lastStopPressMs = now;
-          pulsePress("stop", true);
-        } else if (!shiftHeld && (now - lastStopPressMs) <= DOUBLE_TAP_STOP_MS) {
-          lastStopPressMs = -10000;
-          host.notice("PANIC");
-          pulsePress("panic", true);
+        if (shiftHeld) {
+          pulsePress("play_continue", true);
         } else {
-          pulsePress("play", true);
+          const isPlaying = !!(lastState && lastState.playing);
+          if (isPlaying) {
+            lastStopPressMs = now;
+            pulsePress("stop", true);
+          } else if ((now - lastStopPressMs) <= DOUBLE_TAP_STOP_MS) {
+            lastStopPressMs = -10000;
+            host.notice("PANIC");
+            pulsePress("panic", true);
+          } else {
+            pulsePress("play", true);
+          }
         }
       }
       return;
     }
 
-    // RECORD (CC 77, pulse-only 127)
+    // RECORD (CC 77, pulse-only 127): SeqRecord (Shift -> Quantize / Time Correct)
     if (cc === cfg.recordCc) {
-      pulsePress("record", down);
+      pulsePress(shiftHeld ? "quantize" : "record", down);
       return;
     }
 
-    // OVERDUB (CC 78, pulse-only 127)
+    // OVERDUB (CC 78, pulse-only 127): configurable (default sample_record; Shift -> rec_quantize)
     if (cc === cfg.overdubCc) {
-      pulsePress("overdub", down);
+      pulsePress(shiftHeld ? cfg.overdubShiftAction : cfg.overdubAction, down);
       return;
     }
 
@@ -1047,9 +1053,13 @@
       return;
     }
 
-    // TAP TEMPO (CC 82)
+    // TAP TEMPO (CC 82, momentary 127/0): tap_tempo (Shift -> metronome pulse)
     if (cc === cfg.tapTempoCc) {
-      triggerPress(cc, down, "tap_tempo");
+      if (down && shiftHeld) {
+        pulsePress("metronome", true);
+      } else if (down || pressedControlByCc[cc]) {
+        triggerPress(cc, down, "tap_tempo");
+      }
       return;
     }
   }

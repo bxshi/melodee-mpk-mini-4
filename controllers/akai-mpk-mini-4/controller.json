@@ -43,6 +43,8 @@
     "playCc": 76,
     "recordCc": 77,
     "overdubCc": 78,
+    "overdubAction": "sample_record",
+    "overdubShiftAction": "rec_quantize",
     "tapTempoCc": 82,
     "knobBaseCc": 24
   }
