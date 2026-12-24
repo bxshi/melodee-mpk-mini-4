@@ -1,0 +1,49 @@
+{
+  "api_version": 1,
+  "id": "akai-mpk-mini-4",
+  "name": "Akai MPK Mini IV",
+  "entry": "driver.js",
+  "ports": {
+    "midi": {
+      "match": ["MPK mini IV", "MIDI Port"],
+      "fallback_index": 0
+    },
+    "daw": {
+      "match": ["MPK mini IV", "DAW Port"],
+      "fallback_index": 1
+    },
+    "plugin": {
+      "match": ["MPK mini IV", "Plugin Port"],
+      "fallback_index": 2
+    },
+    "sw_control": {
+      "match": ["MPK mini IV", "Software Control"],
+      "fallback_index": 3
+    }
+  },
+  "consume_ports": ["daw", "plugin", "sw_control"],
+  "config": {
+    "oledEnabled": true,
+    "oledOwnerType": 2,
+    "oledPort": "daw",
+    "autoSelectDawSlot": true,
+    "oledHudMs": 1500,
+    "heartbeatMs": 1500,
+    "padLedsEnabled": true,
+    "tempoSyncEnabled": true,
+    "seedKnobsOnPageChange": true,
+    "pushEncoderCcs": [14, 72],
+    "pushClickCc": 13,
+    "minusCc": 80,
+    "plusCc": 81,
+    "shiftCc": 17,
+    "bankAbCc": 12,
+    "undoCc": 73,
+    "loopCc": 74,
+    "playCc": 76,
+    "recordCc": 77,
+    "overdubCc": 78,
+    "tapTempoCc": 82,
+    "knobBaseCc": 24
+  }
+}

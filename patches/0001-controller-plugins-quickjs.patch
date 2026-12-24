@@ -1,0 +1,2761 @@
+From aa144f09ce45e672b26bc7279eb56fa349e44a83 Mon Sep 17 00:00:00 2001
+From: Dash Shi <baoxu.shi@gmail.com>
+Date: Wed, 23 Dec 2026 19:55:57 -0800
+Subject: [PATCH] Add Melodee/Controllers QuickJS external controller plugin
+ host
+
+---
+ Makefile                                      |    1 +
+ src/melodee/controllers/controller_bridge.cpp |  390 ++++++
+ src/melodee/controllers/controller_bridge.h   |   77 ++
+ src/melodee/controllers/controller_host.cpp   | 1079 +++++++++++++++++
+ src/melodee/controllers/controller_host.h     |  211 ++++
+ src/melodee/melodee_app.cpp                   |   16 +-
+ src/melodee/melodee_app.h                     |    2 +
+ src/melodee/pages/overlays.cpp                |   70 +-
+ src/melodee/pages/page.h                      |    1 +
+ src/melodee/shell/lights.cpp                  |    1 +
+ src/melodee/shell/midi_io.cpp                 |    1 +
+ src/melodee/shell/midi_io.h                   |    6 +
+ src/melodee/shell/settings.h                  |    4 +
+ src/melodee/shell/shell.cpp                   |    8 +
+ src/melodee/shell/shell.h                     |    6 +
+ src/melodee/shell/ui_state.h                  |    7 +
+ tests/controllers.cpp                         |  494 ++++++++
+ tests/test_controllers.py                     |   78 ++
+ 18 files changed, 2449 insertions(+), 3 deletions(-)
+ create mode 100644 src/melodee/controllers/controller_bridge.cpp
+ create mode 100644 src/melodee/controllers/controller_bridge.h
+ create mode 100644 src/melodee/controllers/controller_host.cpp
+ create mode 100644 src/melodee/controllers/controller_host.h
+ create mode 100644 tests/controllers.cpp
+ create mode 100644 tests/test_controllers.py
+
+diff --git a/Makefile b/Makefile
+index 81544f1..602a6c9 100644
+--- a/Makefile
++++ b/Makefile
+@@ -101,6 +101,7 @@ build/obj/quickjs/%.o: $(QUICKJS)/%.c
+ 	$(CC) $(QUICKJS_CFLAGS) -MMD -MP -c $< -o $@
+ -include $(QUICKJS_OBJECTS:.o=.d)
+ build/obj/melodee/schwung/%.o: CPPFLAGS += -isystem $(QUICKJS)
++build/obj/melodee/controllers/%.o: CPPFLAGS += -isystem $(QUICKJS)
+ build/obj/melodee/schwung/schwung_pages.o: src/melodee/schwung/host.js
+ LDLIBS += -Wl,--export-dynamic-symbol=schwung_move_info
+ # A module's fork() (src/melodee/schwung/module_fork.h): Melodee's, which a module's library finds before the C
+diff --git a/src/melodee/controllers/controller_bridge.cpp b/src/melodee/controllers/controller_bridge.cpp
+new file mode 100644
+index 0000000..be26292
+--- /dev/null
++++ b/src/melodee/controllers/controller_bridge.cpp
+@@ -0,0 +1,390 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
++#include "melodee/controllers/controller_bridge.h"
++#include "drivers/card_share.h"
++#include "melodee/engine/command.h"
++#include "melodee/move_screens/common.h"
++#include "melodee/pages/common.h"
++#include "melodee/shell/bindings.h"
++#include "melodee/shell/card_access.h"
++#include "melodee/shell/context.h"
++#include "melodee/shell/fader_job.h"
++#include "melodee/shell/menu.h"
++#include "melodee/shell/shell.h"
++#include "melodee/shell/snapshot.h"
++#include "melodee/ui/icon.h"
++#include "melodee/ui/shades.h"
++#include "runtime/app.h"
++#include <algorithm>
++#include <cctype>
++#include <cstdio>
++#include <cstring>
++
++namespace melodee::controllers {
++namespace {
++
++std::string make_short_label(const std::string& label) {
++    std::string upper;
++    upper.reserve(label.size());
++    for (char ch : label) {
++        if (std::isalnum(static_cast<unsigned char>(ch))) {
++            upper.push_back(char(std::toupper(static_cast<unsigned char>(ch))));
++        }
++    }
++    if (upper.size() <= 4) return upper;
++    // Preserve first char + strip vowels if still > 4, then clamp to 4 chars.
++    std::string compact;
++    compact.push_back(upper[0]);
++    for (size_t i = 1; i < upper.size() && compact.size() < 4; ++i) {
++        char c = upper[i];
++        if (c != 'A' && c != 'E' && c != 'I' && c != 'O' && c != 'U') compact.push_back(c);
++    }
++    if (compact.size() < 3) return upper.substr(0, 4);
++    return compact;
++}
++
++uint32_t rgb_to_hex(Rgb c) {
++    auto scale = [](uint8_t v) -> uint32_t {
++        return std::min<uint32_t>(255u, uint32_t(v) * 2u);
++    };
++    return (scale(c.r) << 16) | (scale(c.g) << 8) | scale(c.b);
++}
++
++void send_button(Shell& shell, SurfaceButton b, bool down, uint32_t now_ms) {
++    SurfaceEvent ev;
++    ev.input.kind = SurfaceInput::Kind::Button;
++    ev.input.index = uint8_t(b);
++    ev.input.pressed = down;
++    shell.surface(ev, now_ms);
++}
++
++void mark_controller_knob(UiState& ui, int index, uint32_t now_ms, const char* label = nullptr,
++                          const char* value = nullptr, float fill = 0.0f, bool bipolar = false) {
++    ui.controller_knob = int8_t(std::clamp(index, 0, 7));
++    ui.controller_knob_at = now_ms ? now_ms : 1;
++    if (label && *label) {
++        std::snprintf(ui.controller_knob_label, sizeof(ui.controller_knob_label), "%s", label);
++        std::snprintf(ui.controller_knob_value, sizeof(ui.controller_knob_value), "%s", value ? value : "");
++        ui.controller_knob_fill = std::clamp(fill, 0.0f, 1.0f);
++        ui.controller_knob_bipolar = bipolar;
++    } else {
++        ui.controller_knob_label[0] = '\0';
++        ui.controller_knob_value[0] = '\0';
++        ui.controller_knob_fill = 0.0f;
++        ui.controller_knob_bipolar = false;
++    }
++}
++
++void apply_track_level(Context& c, unsigned track, int level, int knob_index, uint32_t now_ms, bool named_track) {
++    track %= track_count;
++    const int clamped = std::clamp(level, 0, 127);
++    auto& tr = c.project.tracks[track];
++    tr.mix.level = uint8_t(clamped);
++    c.send({Command::Type::Level, uint8_t(track), 0, 0, int16_t(clamped)});
++    if (track == c.ui.track % track_count) c.record_motion(int(motion_level), clamped);
++    char lbl[24];
++    char val[24];
++    if (named_track) std::snprintf(lbl, sizeof(lbl), "T%u LEVEL", track + 1);
++    else std::snprintf(lbl, sizeof(lbl), "TRACK VOL");
++    std::snprintf(val, sizeof(val), "%d%%", clamped * 100 / 127);
++    mark_controller_knob(c.ui, knob_index, now_ms, lbl, val, float(clamped) / 127.0f, false);
++}
++
++} // namespace
++
++ControllerBridge::~ControllerBridge() {
++    shutdown();
++}
++
++void ControllerBridge::set_wake_midi(std::function<void()> wake) {
++    host_.set_wake_callback(std::move(wake));
++}
++
++bool ControllerBridge::on_midi(const MidiPortInfo& port, const MidiPacket& packet) {
++    if (port.surface || !packet.size) return false;
++    return host_.on_midi(port.address, packet);
++}
++
++void ControllerBridge::pump_midi(Shell& shell, MidiOutput& out, uint32_t now_ms) {
++    OutboundMidi msg;
++    while (host_.pop_outbound(msg)) {
++        out.send(msg.address, msg.packet);
++    }
++    Action action;
++    while (host_.pop_action(action)) {
++        apply_action(shell, action, now_ms);
++    }
++    std::string note;
++    while (host_.pop_notice(note)) {
++        shell.console(now_ms, [&](Context& c) { c.notice(ui::Icon::Din, note); });
++    }
++}
++
++void ControllerBridge::publish_pads(const std::array<Rgb, 16>& pads_lit) {
++    std::lock_guard<std::mutex> lock(state_lock_);
++    latest_pads_ = pads_lit;
++    have_pads_ = true;
++}
++
++void ControllerBridge::publish_snapshot(const Snapshot& s, uint32_t now_ms) {
++    HostState next;
++    const unsigned tr_idx = s.ui.track % track_count;
++    const auto& tr = s.track();
++    next.track_index = int(tr_idx);
++    next.track_name = move_screens::track_name(s, tr_idx);
++    next.track_color = ui::track_shades[track_colour_slot(tr, tr_idx)][0];
++
++    const auto look = move_screens::page_look(s);
++    next.page_name = menu_page_name(s.ui.page);
++    next.stage_name = (s.ui.page == PageId::Stage) ? look.name : look.tag;
++    next.bpm = double(s.tempo) / 10.0;
++    next.playing = s.playing;
++    next.recording = s.ui.recording || s.ui.rec_armed;
++    next.shift = s.ui.shift;
++    next.pad_bank = int(tr.engine == EngineKind::Sampler ? tr.bank : s.ui.pattern_bank);
++
++    const auto play = pad_play_knobs(s.project, s.ui);
++    next.knob_mode = play.on ? "play8" : "cards";
++
++    const auto cells = move_screens::knob_cells(s);
++    for (int i = 0; i < 8; ++i) {
++        auto& k = next.knobs[size_t(i)];
++        k.index = i;
++        if (cells[size_t(i)].bound) {
++            k.label = cells[size_t(i)].label;
++            k.short_label = make_short_label(k.label);
++            k.value = cells[size_t(i)].value;
++            k.fill = std::clamp(cells[size_t(i)].fill, 0.0f, 1.0f);
++            k.bipolar = cells[size_t(i)].bipolar;
++            k.active = true;
++        } else if (i == 7 && !play.on) {
++            k.label = "TRACK VOL";
++            k.short_label = "VOL";
++            char val[16];
++            std::snprintf(val, sizeof(val), "%d%%", int(tr.mix.level) * 100 / 127);
++            k.value = val;
++            k.fill = float(tr.mix.level) / 127.0f;
++            k.bipolar = false;
++            k.active = tr.used();
++        }
++    }
++
++    // Touched knob (prefer explicit controller knob turn within 1500 ms, else move_screens::touched).
++    if (s.ui.controller_knob >= 0 && s.ui.controller_knob_at && now_ms >= s.ui.controller_knob_at &&
++        now_ms - s.ui.controller_knob_at < 1500) {
++        next.touched_knob = int(s.ui.controller_knob);
++        next.touched_age_ms = now_ms - s.ui.controller_knob_at;
++        if (s.ui.controller_knob_label[0] && next.touched_knob >= 0 && next.touched_knob < 8) {
++            auto& tk = next.knobs[size_t(next.touched_knob)];
++            tk.label = s.ui.controller_knob_label;
++            tk.short_label = make_short_label(tk.label);
++            tk.value = s.ui.controller_knob_value;
++            tk.fill = s.ui.controller_knob_fill;
++            tk.bipolar = s.ui.controller_knob_bipolar;
++            tk.active = true;
++        }
++    } else if (const auto t = move_screens::touched(s); t.knob > 0) {
++        next.touched_knob = t.knob - 1;
++        uint32_t at = (t.knob == 7) ? s.ui.fader_moved_at : (play.on ? s.ui.knob_turned_at : s.ui.turned_at);
++        next.touched_age_ms = (at && now_ms >= at) ? (now_ms - at) : 0;
++    }
++
++    std::array<Rgb, 16> pads_rgb {};
++    bool use_pads_rgb = false;
++    {
++        std::lock_guard<std::mutex> lock(state_lock_);
++        pads_rgb = latest_pads_;
++        use_pads_rgb = have_pads_;
++    }
++
++    const bool kit = (tr.engine == EngineKind::Sampler);
++    const unsigned bank_base = unsigned(tr.bank % sampler_banks) * 16u;
++    for (unsigned i = 0; i < 16; ++i) {
++        auto& p = next.pads[i];
++        p.index = int(i);
++        if (kit) {
++            const unsigned pad = (bank_base + i) % sampler_pads;
++            p.populated = tr.pads[pad].used();
++            p.muted = tr.pad_muted(pad);
++            p.active = ((s.ui.held_pads >> i) & 1u) != 0 || tr.last_pad == pad;
++        } else {
++            p.populated = i < track_count && s.project.tracks[i].used();
++            p.muted = i < track_count && s.track_muted(i);
++            p.active = ((s.ui.held_pads >> i) & 1u) != 0 || i == tr_idx;
++        }
++        p.color = use_pads_rgb ? rgb_to_hex(pads_rgb[i]) : (p.populated ? next.track_color : 0u);
++    }
++
++    std::lock_guard<std::mutex> lock(state_lock_);
++    latest_state_ = std::move(next);
++    have_state_ = true;
++}
++
++void ControllerBridge::service(const Hardware& hardware, const std::string& card_root, uint32_t now_ms) {
++    const std::string dir = (hardware.card.status().state == CardShareState::Home && !card_root.empty())
++                                ? (card_root + "/Melodee/Controllers")
++                                : std::string();
++    if (dir != last_controllers_dir_) {
++        last_controllers_dir_ = dir;
++        host_.set_controllers_dir(dir);
++    }
++
++    // Reconcile open MIDI ports at ~2 Hz (or immediately on first scan).
++    if (!last_port_scan_ms_ || now_ms - last_port_scan_ms_ >= 500) {
++        last_port_scan_ms_ = now_ms ? now_ms : 1;
++        std::vector<PortInfo> ports;
++        ports.reserve(hardware.midi.ports.size());
++        for (const auto& mp : hardware.midi.ports) {
++            ports.push_back({mp.address, mp.card, mp.name, mp.driver, mp.input, mp.output, mp.surface});
++        }
++        host_.update_ports(ports, uint64_t(now_ms));
++        active_count_.store(unsigned(host_.active_count()), std::memory_order_relaxed);
++    }
++
++    HostState state_copy;
++    bool push_state = false;
++    {
++        std::lock_guard<std::mutex> lock(state_lock_);
++        if (have_state_) {
++            state_copy = latest_state_;
++            push_state = true;
++        }
++    }
++    host_.tick(uint64_t(now_ms), push_state ? &state_copy : nullptr);
++}
++
++void ControllerBridge::shutdown() {
++    host_.shutdown();
++    active_count_.store(0, std::memory_order_relaxed);
++}
++
++std::string ControllerBridge::status() const {
++    return "melodee_controllers=" + std::to_string(active_count_.load(std::memory_order_relaxed));
++}
++
++void ControllerBridge::apply_action(Shell& shell, const Action& a, uint32_t now_ms) {
++    switch (a.kind) {
++    case Action::Kind::KnobTurn: {
++        const int index = std::clamp(a.index, 0, 7);
++        if (a.delta == 0) return;
++        if (a.layer == "mixer") {
++            shell.console(now_ms, [&](Context& c) {
++                const unsigned base = (c.ui.track / 8u) * 8u;
++                const unsigned t = (base + unsigned(index)) % track_count;
++                const int next = std::clamp(int(c.project.tracks[t].mix.level) + a.delta, 0, 127);
++                apply_track_level(c, t, next, index, now_ms, true);
++            });
++            return;
++        }
++        if (shell.console_knob_turn(unsigned(index), a.delta, a.fine, now_ms)) {
++            shell.console(now_ms, [&](Context& c) { mark_controller_knob(c.ui, index, now_ms); });
++            return;
++        }
++        if (index < 3) {
++            shell.console_turn(unsigned(index), false, a.delta, a.fine, now_ms);
++            shell.console(now_ms, [&](Context& c) { mark_controller_knob(c.ui, index, now_ms); });
++        } else if (index < 6) {
++            shell.console_turn(unsigned(index - 3), true, a.delta, a.fine, now_ms);
++            shell.console(now_ms, [&](Context& c) { mark_controller_knob(c.ui, index, now_ms); });
++        } else if (index == 6) {
++            shell.console_turn(3, false, a.delta, a.fine, now_ms);
++            shell.console(now_ms, [&](Context& c) { mark_controller_knob(c.ui, 6, now_ms); });
++        } else {
++            shell.console(now_ms, [&](Context& c) {
++                const unsigned t = c.ui.track % track_count;
++                const int next = std::clamp(int(c.project.tracks[t].mix.level) + a.delta, 0, 127);
++                apply_track_level(c, t, next, 7, now_ms, false);
++            });
++        }
++        return;
++    }
++    case Action::Kind::KnobSet: {
++        const int index = std::clamp(a.index, 0, 7);
++        const int pos = std::clamp(a.value, 0, 127);
++        if (a.layer == "mixer") {
++            shell.console(now_ms, [&](Context& c) {
++                const unsigned base = (c.ui.track / 8u) * 8u;
++                const unsigned t = (base + unsigned(index)) % track_count;
++                apply_track_level(c, t, pos, index, now_ms, true);
++            });
++            return;
++        }
++        shell.console(now_ms, [&](Context& c) {
++            auto& ui = c.ui;
++            if (ui.loading || ui.update.phase != 0 || card_owns_controls(ui) || ui.menu || ui.history ||
++                ui.options != UiState::Options::None || ui.ask != UiState::Ask::None) {
++                return;
++            }
++            if (const auto play = pad_play_knobs(c.project, ui); play.on) {
++                const auto& b = play.knobs[size_t(index)];
++                if (!b.bound()) return;
++                ui.knob_turned = int8_t(index);
++                ui.knob_turned_at = now_ms;
++                ui.turning = -1;
++                c.apply(b, b.at(pos));
++                mark_controller_knob(ui, index, now_ms);
++                return;
++            }
++            if (index < 6) {
++                const bool shifted = index >= 3;
++                const unsigned card = unsigned(index % 3);
++                const auto b = page_bindings(c.project, ui, c.pattern(), shifted)[card];
++                if (!b.bound()) return;
++                if (shifted) ui.shift_used = true;
++                ui.turning = int8_t(card);
++                ui.turned_at = now_ms;
++                ui.last_pot = int8_t(card);
++                ui.last_pot_shift = shifted;
++                c.apply(b, b.at(pos));
++                release(ui.pots[card]);
++                mark_controller_knob(ui, index, now_ms);
++            } else if (index == 6) {
++                const auto job = fader_job(c.project, ui);
++                if (!job.binding.bound()) return;
++                ui.fader_moved_at = now_ms;
++                c.apply(job.binding, job.binding.at(pos));
++                mark_controller_knob(ui, 6, now_ms);
++            } else {
++                apply_track_level(c, ui.track % track_count, pos, 7, now_ms, false);
++            }
++        });
++        return;
++    }
++    case Action::Kind::Wheel: {
++        if (a.delta == 0) return;
++        bool need_shift = false;
++        if (a.shift) {
++            shell.view([&](const Context& c) { need_shift = !c.ui.shift; return 0; });
++        }
++        if (need_shift) send_button(shell, SurfaceButton::Shift, true, now_ms);
++        shell.console_wheel(a.delta, now_ms);
++        if (need_shift) send_button(shell, SurfaceButton::Shift, false, now_ms);
++        return;
++    }
++    case Action::Kind::Shift: {
++        send_button(shell, SurfaceButton::Shift, a.down, now_ms);
++        return;
++    }
++    case Action::Kind::Press: {
++        const std::string& ctl = a.control;
++        if (ctl == "wheel_push") send_button(shell, SurfaceButton::WheelPush, a.down, now_ms);
++        else if (ctl == "minus") send_button(shell, SurfaceButton::Minus, a.down, now_ms);
++        else if (ctl == "plus") send_button(shell, SurfaceButton::Plus, a.down, now_ms);
++        else if (ctl == "play") send_button(shell, SurfaceButton::Play, a.down, now_ms);
++        else if (ctl == "stop") send_button(shell, SurfaceButton::Stop, a.down, now_ms);
++        else if (ctl == "record" || ctl == "overdub") send_button(shell, SurfaceButton::SeqRecord, a.down, now_ms);
++        else if (ctl == "loop") send_button(shell, SurfaceButton::Loop, a.down, now_ms);
++        else if (ctl == "tap_tempo") send_button(shell, SurfaceButton::TapTempo, a.down, now_ms);
++        else if (ctl == "bank_next") send_button(shell, SurfaceButton::PadBank, a.down, now_ms);
++        else if (ctl == "undo") { if (a.down) shell.console(now_ms, [](Context& c) { c.undo(); }); }
++        else if (ctl == "redo") { if (a.down) shell.console(now_ms, [](Context& c) { c.redo(); }); }
++        else if (ctl == "panic") { if (a.down) shell.midi_panic(now_ms); }
++        else if (ctl == "back") { if (a.down) shell.console(now_ms, [](Context& c) { c.back(); }); }
++        return;
++    }
++    case Action::Kind::None:
++        return;
++    }
++}
++
++} // namespace melodee::controllers
+diff --git a/src/melodee/controllers/controller_bridge.h b/src/melodee/controllers/controller_bridge.h
+new file mode 100644
+index 0000000..aece77e
+--- /dev/null
++++ b/src/melodee/controllers/controller_bridge.h
+@@ -0,0 +1,77 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
++#pragma once
++#include "melodee/controllers/controller_host.h"
++#include "surface/leds.h"
++#include <array>
++#include <atomic>
++#include <cstdint>
++#include <functional>
++#include <mutex>
++#include <string>
++
++struct Hardware;
++class MidiOutput;
++struct MidiPortInfo;
++
++namespace melodee {
++
++class Shell;
++struct Snapshot;
++
++namespace controllers {
++
++// Glue connecting the standalone QuickJS ControllerHost to Melodee's Shell,
++// MidiIo, MidiOutput, Hardware, and Snapshot.
++class ControllerBridge {
++public:
++    ControllerBridge() = default;
++    ~ControllerBridge();
++    ControllerBridge(const ControllerBridge&) = delete;
++    ControllerBridge& operator=(const ControllerBridge&) = delete;
++
++    void set_wake_midi(std::function<void()> wake);
++
++    // MIDI thread: filter hook registered on MidiIo. Enqueues inbound packets
++    // for matched controller ports and returns true if the port is in `consume_ports`.
++    bool on_midi(const MidiPortInfo& port, const MidiPacket& packet);
++
++    // MIDI thread (MelodeeApp::midi_output): drains outbound MIDI packets,
++    // shell actions, and notices produced by controller scripts.
++    void pump_midi(Shell& shell, MidiOutput& out, uint32_t now_ms);
++
++    // MIDI thread (MelodeeApp::lights): captures latest 16 pad RGB LEDs.
++    void publish_pads(const std::array<Rgb, 16>& pads_lit);
++
++    // Screen thread (MelodeeApp::prepare_screen): projects Melodee Snapshot
++    // into HostState for controller scripts.
++    void publish_snapshot(const Snapshot& s, uint32_t now_ms);
++
++    // Service thread (MelodeeApp::service): scans `<card>/Melodee/Controllers/`,
++    // reconciles open MIDI ports, runs JS tick + timers + state diffs.
++    void service(const Hardware& hardware, const std::string& card_root, uint32_t now_ms);
++
++    // Shutdown cleanly before Shell/App teardown.
++    void shutdown();
++
++    // Diagnostics for MelodeeApp::status().
++    std::string status() const;
++
++private:
++    void apply_action(Shell& shell, const Action& action, uint32_t now_ms);
++
++    ControllerHost host_;
++    std::string last_controllers_dir_;
++    uint32_t last_port_scan_ms_ = 0;
++
++    mutable std::mutex state_lock_;
++    HostState latest_state_;
++    std::array<Rgb, 16> latest_pads_ {};
++    bool have_state_ = false;
++    bool have_pads_ = false;
++
++    std::atomic<unsigned> active_count_ {0};
++};
++
++} // namespace controllers
++} // namespace melodee
+diff --git a/src/melodee/controllers/controller_host.cpp b/src/melodee/controllers/controller_host.cpp
+new file mode 100644
+index 0000000..2e9b3e4
+--- /dev/null
++++ b/src/melodee/controllers/controller_host.cpp
+@@ -0,0 +1,1079 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
++#include "melodee/controllers/controller_host.h"
++#include <quickjs.h>
++#include <algorithm>
++#include <cctype>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <iterator>
++#include <utility>
++
++namespace melodee::controllers {
++namespace {
++
++uint64_t monotonic_ms() {
++    return uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
++        std::chrono::steady_clock::now().time_since_epoch()).count());
++}
++
++std::string to_lower_ascii(std::string s) {
++    for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
++    return s;
++}
++
++bool read_file_text(const std::filesystem::path& path, std::string& out) {
++    std::ifstream in(path, std::ios::binary);
++    if (!in) return false;
++    out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
++    return true;
++}
++
++bool safe_relative_entry(const std::string& entry) {
++    if (entry.empty() || entry[0] == '/') return false;
++    std::filesystem::path p(entry);
++    for (const auto& part : p) {
++        if (part == "..") return false;
++    }
++    return true;
++}
++
++std::string js_to_string(JSContext* ctx, JSValueConst val) {
++    const char* cstr = JS_ToCString(ctx, val);
++    if (!cstr) return {};
++    std::string out(cstr);
++    JS_FreeCString(ctx, cstr);
++    return out;
++}
++
++std::string js_exception_string(JSContext* ctx) {
++    JSValue ex = JS_GetException(ctx);
++    std::string msg = js_to_string(ctx, ex);
++    JSValue stack = JS_GetPropertyStr(ctx, ex, "stack");
++    if (!JS_IsUndefined(stack) && !JS_IsNull(stack)) {
++        std::string st = js_to_string(ctx, stack);
++        if (!st.empty()) msg += "\n" + st;
++    }
++    JS_FreeValue(ctx, stack);
++    JS_FreeValue(ctx, ex);
++    return msg;
++}
++
++bool get_prop_string(JSContext* ctx, JSValueConst obj, const char* key, std::string& out) {
++    JSValue v = JS_GetPropertyStr(ctx, obj, key);
++    if (JS_IsException(v)) {
++        JS_FreeValue(ctx, JS_GetException(ctx));
++        return false;
++    }
++    bool ok = JS_IsString(v);
++    if (ok) out = js_to_string(ctx, v);
++    JS_FreeValue(ctx, v);
++    return ok;
++}
++
++bool get_prop_int(JSContext* ctx, JSValueConst obj, const char* key, int& out) {
++    JSValue v = JS_GetPropertyStr(ctx, obj, key);
++    if (JS_IsException(v)) {
++        JS_FreeValue(ctx, JS_GetException(ctx));
++        return false;
++    }
++    bool ok = false;
++    if (JS_IsNumber(v)) {
++        int32_t n = 0;
++        if (JS_ToInt32(ctx, &n, v) == 0) {
++            out = int(n);
++            ok = true;
++        }
++    }
++    JS_FreeValue(ctx, v);
++    return ok;
++}
++
++bool get_prop_bool(JSContext* ctx, JSValueConst obj, const char* key, bool& out) {
++    JSValue v = JS_GetPropertyStr(ctx, obj, key);
++    if (JS_IsException(v)) {
++        JS_FreeValue(ctx, JS_GetException(ctx));
++        return false;
++    }
++    bool ok = !JS_IsUndefined(v) && !JS_IsNull(v);
++    if (ok) {
++        int b = JS_ToBool(ctx, v);
++        if (b >= 0) out = (b != 0);
++        else ok = false;
++    }
++    JS_FreeValue(ctx, v);
++    return ok;
++}
++
++bool parse_manifest_json(const std::filesystem::path& dir, const std::string& json_text, ControllerManifest& out) {
++    JSRuntime* rt = JS_NewRuntime();
++    if (!rt) return false;
++    JS_SetMemoryLimit(rt, 2 * 1024 * 1024);
++    JSContext* ctx = JS_NewContext(rt);
++    if (!ctx) {
++        JS_FreeRuntime(rt);
++        return false;
++    }
++
++    bool ok = false;
++    const std::string filename = (dir / "controller.json").string();
++    JSValue root = JS_ParseJSON(ctx, json_text.c_str(), json_text.size(), filename.c_str());
++    if (!JS_IsException(root) && JS_IsObject(root)) {
++        ControllerManifest m;
++        m.dir = dir.string();
++        int api = 0;
++        if (get_prop_int(ctx, root, "api_version", api) && api == 1 &&
++            get_prop_string(ctx, root, "id", m.id) && !m.id.empty()) {
++            m.api_version = api;
++            if (!get_prop_string(ctx, root, "name", m.name) || m.name.empty()) m.name = m.id;
++            std::string entry;
++            if (get_prop_string(ctx, root, "entry", entry) && !entry.empty()) m.entry = entry;
++            else m.entry = "driver.js";
++
++            if (safe_relative_entry(m.entry)) {
++                m.entry_path = (dir / m.entry).string();
++
++                // ports: { "<role>": { "match": [...], "fallback_index": N }, ... }
++                JSValue ports = JS_GetPropertyStr(ctx, root, "ports");
++                if (JS_IsObject(ports) && !JS_IsNull(ports)) {
++                    JSPropertyEnum* props = nullptr;
++                    uint32_t prop_count = 0;
++                    if (JS_GetOwnPropertyNames(ctx, &props, &prop_count, ports, JS_GPN_STRING_MASK | JS_GPN_ENUM_ONLY) == 0) {
++                        for (uint32_t i = 0; i < prop_count; ++i) {
++                            const char* role_cstr = JS_AtomToCString(ctx, props[i].atom);
++                            if (!role_cstr) continue;
++                            std::string role(role_cstr);
++                            JS_FreeCString(ctx, role_cstr);
++
++                            JSValue spec = JS_GetProperty(ctx, ports, props[i].atom);
++                            if (JS_IsObject(spec) && !JS_IsNull(spec)) {
++                                PortRule rule;
++                                JSValue match = JS_GetPropertyStr(ctx, spec, "match");
++                                if (JS_IsArray(ctx, match)) {
++                                    JSValue len_v = JS_GetPropertyStr(ctx, match, "length");
++                                    uint32_t len = 0;
++                                    JS_ToUint32(ctx, &len, len_v);
++                                    JS_FreeValue(ctx, len_v);
++                                    for (uint32_t k = 0; k < len; ++k) {
++                                        JSValue item = JS_GetPropertyUint32(ctx, match, k);
++                                        if (JS_IsString(item)) {
++                                            std::string sub = js_to_string(ctx, item);
++                                            if (!sub.empty()) rule.match.push_back(std::move(sub));
++                                        }
++                                        JS_FreeValue(ctx, item);
++                                    }
++                                }
++                                JS_FreeValue(ctx, match);
++                                int fb = -1;
++                                if (get_prop_int(ctx, spec, "fallback_index", fb)) rule.fallback_index = fb;
++                                m.ports.emplace(std::move(role), std::move(rule));
++                            }
++                            JS_FreeValue(ctx, spec);
++                        }
++                        for (uint32_t i = 0; i < prop_count; ++i) JS_FreeAtom(ctx, props[i].atom);
++                        js_free(ctx, props);
++                    }
++                }
++                JS_FreeValue(ctx, ports);
++
++                // consume_ports: [ "daw", "plugin", ... ]
++                JSValue consume = JS_GetPropertyStr(ctx, root, "consume_ports");
++                if (JS_IsArray(ctx, consume)) {
++                    JSValue len_v = JS_GetPropertyStr(ctx, consume, "length");
++                    uint32_t len = 0;
++                    JS_ToUint32(ctx, &len, len_v);
++                    JS_FreeValue(ctx, len_v);
++                    for (uint32_t k = 0; k < len; ++k) {
++                        JSValue item = JS_GetPropertyUint32(ctx, consume, k);
++                        if (JS_IsString(item)) m.consume_ports.push_back(js_to_string(ctx, item));
++                        JS_FreeValue(ctx, item);
++                    }
++                }
++                JS_FreeValue(ctx, consume);
++
++                // config: arbitrary JSON object -> serialized back for instance's JSContext
++                JSValue cfg = JS_GetPropertyStr(ctx, root, "config");
++                if (JS_IsObject(cfg) && !JS_IsNull(cfg)) {
++                    JSValue str = JS_JSONStringify(ctx, cfg, JS_UNDEFINED, JS_UNDEFINED);
++                    if (!JS_IsException(str) && JS_IsString(str)) {
++                        m.config_json = js_to_string(ctx, str);
++                    } else if (JS_IsException(str)) {
++                        JS_FreeValue(ctx, JS_GetException(ctx));
++                    }
++                    JS_FreeValue(ctx, str);
++                }
++                JS_FreeValue(ctx, cfg);
++
++                out = std::move(m);
++                ok = true;
++            }
++        }
++    } else if (JS_IsException(root)) {
++        JS_FreeValue(ctx, JS_GetException(ctx));
++    }
++
++    JS_FreeValue(ctx, root);
++    JS_FreeContext(ctx);
++    JS_FreeRuntime(rt);
++    return ok;
++}
++
++bool port_matches_all(const PortInfo& p, const std::vector<std::string>& needles) {
++    if (needles.empty()) return false;
++    bool in_name = true;
++    for (const auto& sub : needles) {
++        if (!contains_icase(p.name, sub)) { in_name = false; break; }
++    }
++    if (in_name) return true;
++    if (p.card.empty()) return false;
++    const std::string combined = p.card + " " + p.name;
++    for (const auto& sub : needles) {
++        if (!contains_icase(combined, sub)) return false;
++    }
++    return true;
++}
++
++bool port_matches_device(const PortInfo& p, const std::string& first_needle) {
++    if (first_needle.empty()) return false;
++    if (contains_icase(p.name, first_needle)) return true;
++    if (!p.card.empty() && contains_icase(p.card, first_needle)) return true;
++    return false;
++}
++
++std::string match_direction(const PortRule& rule, const std::vector<PortInfo>& open_ports, bool want_input) {
++    auto dir_ok = [want_input](const PortInfo& p) {
++        return !p.surface && (want_input ? p.input : p.output);
++    };
++    for (const auto& p : open_ports) {
++        if (dir_ok(p) && port_matches_all(p, rule.match)) return p.address;
++    }
++    if (rule.fallback_index >= 0 && !rule.match.empty()) {
++        std::vector<std::string> candidates;
++        for (const auto& p : open_ports) {
++            if (dir_ok(p) && port_matches_device(p, rule.match[0])) candidates.push_back(p.address);
++        }
++        if (size_t(rule.fallback_index) < candidates.size()) return candidates[size_t(rule.fallback_index)];
++    }
++    return {};
++}
++
++bool extract_midi_bytes(JSContext* ctx, JSValueConst val, MidiPacket& out) {
++    out.size = 0;
++    size_t byte_offset = 0, byte_len = 0, bytes_per_element = 0;
++    JSValue abuf = JS_GetTypedArrayBuffer(ctx, val, &byte_offset, &byte_len, &bytes_per_element);
++    if (!JS_IsException(abuf)) {
++        size_t total = 0;
++        const uint8_t* ptr = JS_GetArrayBuffer(ctx, &total, abuf);
++        bool ok = ptr != nullptr && byte_len > 0 && byte_len <= out.bytes.size() &&
++                  byte_offset <= total && byte_len <= total - byte_offset;
++        if (ok) {
++            std::memcpy(out.bytes.data(), ptr + byte_offset, byte_len);
++            out.size = unsigned(byte_len);
++        }
++        JS_FreeValue(ctx, abuf);
++        return ok;
++    }
++    JS_FreeValue(ctx, JS_GetException(ctx));
++
++    if (!JS_IsArray(ctx, val)) return false;
++    JSValue len_v = JS_GetPropertyStr(ctx, val, "length");
++    uint32_t len = 0;
++    if (JS_ToUint32(ctx, &len, len_v) != 0) {
++        JS_FreeValue(ctx, len_v);
++        return false;
++    }
++    JS_FreeValue(ctx, len_v);
++    if (len == 0 || len > out.bytes.size()) return false;
++    for (uint32_t i = 0; i < len; ++i) {
++        JSValue item = JS_GetPropertyUint32(ctx, val, i);
++        int32_t b = 0;
++        if (JS_ToInt32(ctx, &b, item) != 0) {
++            JS_FreeValue(ctx, item);
++            return false;
++        }
++        JS_FreeValue(ctx, item);
++        out.bytes[i] = uint8_t(b & 0xff);
++    }
++    out.size = unsigned(len);
++    return true;
++}
++
++JSValue build_state_object(JSContext* ctx, const HostState& s) {
++    JSValue obj = JS_NewObject(ctx);
++    JS_SetPropertyStr(ctx, obj, "trackIndex", JS_NewInt32(ctx, s.track_index));
++    JS_SetPropertyStr(ctx, obj, "trackName", JS_NewString(ctx, s.track_name.c_str()));
++    JS_SetPropertyStr(ctx, obj, "trackColor", JS_NewUint32(ctx, s.track_color));
++    JS_SetPropertyStr(ctx, obj, "pageName", JS_NewString(ctx, s.page_name.c_str()));
++    JS_SetPropertyStr(ctx, obj, "stageName", JS_NewString(ctx, s.stage_name.c_str()));
++    JS_SetPropertyStr(ctx, obj, "bpm", JS_NewFloat64(ctx, s.bpm));
++    JS_SetPropertyStr(ctx, obj, "playing", JS_NewBool(ctx, s.playing ? 1 : 0));
++    JS_SetPropertyStr(ctx, obj, "recording", JS_NewBool(ctx, s.recording ? 1 : 0));
++    JS_SetPropertyStr(ctx, obj, "shift", JS_NewBool(ctx, s.shift ? 1 : 0));
++    JS_SetPropertyStr(ctx, obj, "padBank", JS_NewInt32(ctx, s.pad_bank));
++    JS_SetPropertyStr(ctx, obj, "knobMode", JS_NewString(ctx, s.knob_mode.c_str()));
++    JS_SetPropertyStr(ctx, obj, "touchedKnob", JS_NewInt32(ctx, s.touched_knob));
++    JS_SetPropertyStr(ctx, obj, "touchedAgeMs", JS_NewUint32(ctx, s.touched_age_ms));
++
++    JSValue knobs = JS_NewArray(ctx);
++    for (uint32_t i = 0; i < s.knobs.size(); ++i) {
++        const auto& k = s.knobs[i];
++        JSValue ko = JS_NewObject(ctx);
++        JS_SetPropertyStr(ctx, ko, "index", JS_NewInt32(ctx, k.index));
++        JS_SetPropertyStr(ctx, ko, "label", JS_NewString(ctx, k.label.c_str()));
++        JS_SetPropertyStr(ctx, ko, "shortLabel", JS_NewString(ctx, k.short_label.c_str()));
++        JS_SetPropertyStr(ctx, ko, "value", JS_NewString(ctx, k.value.c_str()));
++        JS_SetPropertyStr(ctx, ko, "fill", JS_NewFloat64(ctx, double(k.fill)));
++        JS_SetPropertyStr(ctx, ko, "bipolar", JS_NewBool(ctx, k.bipolar ? 1 : 0));
++        JS_SetPropertyStr(ctx, ko, "active", JS_NewBool(ctx, k.active ? 1 : 0));
++        JS_SetPropertyUint32(ctx, knobs, i, ko);
++    }
++    JS_SetPropertyStr(ctx, obj, "knobs", knobs);
++
++    JSValue pads = JS_NewArray(ctx);
++    for (uint32_t i = 0; i < s.pads.size(); ++i) {
++        const auto& p = s.pads[i];
++        JSValue po = JS_NewObject(ctx);
++        JS_SetPropertyStr(ctx, po, "index", JS_NewInt32(ctx, p.index));
++        JS_SetPropertyStr(ctx, po, "active", JS_NewBool(ctx, p.active ? 1 : 0));
++        JS_SetPropertyStr(ctx, po, "populated", JS_NewBool(ctx, p.populated ? 1 : 0));
++        JS_SetPropertyStr(ctx, po, "muted", JS_NewBool(ctx, p.muted ? 1 : 0));
++        JS_SetPropertyStr(ctx, po, "color", JS_NewUint32(ctx, p.color));
++        JS_SetPropertyUint32(ctx, pads, i, po);
++    }
++    JS_SetPropertyStr(ctx, obj, "pads", pads);
++
++    return obj;
++}
++
++} // namespace
++
++// ---------------------------------------------------------------- helpers
++
++bool contains_icase(const std::string& haystack, const std::string& needle) {
++    if (needle.empty()) return true;
++    const std::string h = to_lower_ascii(haystack);
++    const std::string n = to_lower_ascii(needle);
++    return h.find(n) != std::string::npos;
++}
++
++std::unordered_map<std::string, MatchedPort> match_ports(
++    const ControllerManifest& manifest, const std::vector<PortInfo>& open_ports) {
++    std::unordered_map<std::string, MatchedPort> out;
++    for (const auto& [role, rule] : manifest.ports) {
++        MatchedPort mp;
++        mp.input_address = match_direction(rule, open_ports, true);
++        mp.output_address = match_direction(rule, open_ports, false);
++        out.emplace(role, std::move(mp));
++    }
++    return out;
++}
++
++std::vector<ControllerManifest> discover_controllers(const std::string& controllers_dir) {
++    std::vector<ControllerManifest> out;
++    if (controllers_dir.empty()) return out;
++    std::error_code ec;
++    if (!std::filesystem::is_directory(controllers_dir, ec)) return out;
++
++    std::vector<std::filesystem::path> dirs;
++    for (const auto& entry : std::filesystem::directory_iterator(controllers_dir, ec)) {
++        if (entry.is_directory(ec)) dirs.push_back(entry.path());
++    }
++    std::sort(dirs.begin(), dirs.end());
++
++    for (const auto& dir : dirs) {
++        const auto manifest_path = dir / "controller.json";
++        if (!std::filesystem::is_regular_file(manifest_path, ec)) continue;
++        std::string text;
++        if (!read_file_text(manifest_path, text)) continue;
++        ControllerManifest m;
++        if (parse_manifest_json(dir, text, m) && std::filesystem::is_regular_file(m.entry_path, ec)) {
++            out.push_back(std::move(m));
++        }
++    }
++    return out;
++}
++
++bool state_differs(const HostState& a, const HostState& b) {
++    if (a.track_index != b.track_index || a.track_name != b.track_name || a.track_color != b.track_color ||
++        a.page_name != b.page_name || a.stage_name != b.stage_name ||
++        std::lround(a.bpm * 10.0) != std::lround(b.bpm * 10.0) ||
++        a.playing != b.playing || a.recording != b.recording || a.shift != b.shift ||
++        a.pad_bank != b.pad_bank || a.knob_mode != b.knob_mode || a.touched_knob != b.touched_knob) {
++        return true;
++    }
++    for (size_t i = 0; i < a.knobs.size(); ++i) {
++        const auto& ka = a.knobs[i];
++        const auto& kb = b.knobs[i];
++        if (ka.index != kb.index || ka.label != kb.label || ka.short_label != kb.short_label ||
++            ka.value != kb.value || ka.bipolar != kb.bipolar || ka.active != kb.active ||
++            std::lround(ka.fill * 1000.0f) != std::lround(kb.fill * 1000.0f)) {
++            return true;
++        }
++    }
++    for (size_t i = 0; i < a.pads.size(); ++i) {
++        const auto& pa = a.pads[i];
++        const auto& pb = b.pads[i];
++        if (pa.index != pb.index || pa.active != pb.active || pa.populated != pb.populated ||
++            pa.muted != pb.muted || pa.color != pb.color) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// ---------------------------------------------------------------- Instance
++
++struct ControllerHost::Instance {
++    struct MidiListener {
++        std::string role;
++        JSValue fn = JS_UNDEFINED;
++    };
++    struct Timer {
++        int id = 0;
++        uint64_t period_ms = 100;
++        uint64_t next_ms = 0;
++        JSValue fn = JS_UNDEFINED;
++    };
++
++    ControllerHost* host = nullptr;
++    ControllerManifest manifest;
++    std::unordered_map<std::string, MatchedPort> matched;
++    std::unordered_map<std::string, std::string> input_to_role;
++    JSRuntime* rt = nullptr;
++    JSContext* ctx = nullptr;
++
++    std::vector<JSValue> on_connect;
++    std::vector<JSValue> on_disconnect;
++    std::vector<JSValue> on_state;
++    std::vector<MidiListener> on_midi;
++    std::vector<Timer> timers;
++    int next_timer_id = 1;
++
++    bool state_sent = false;
++    HostState last_state;
++    bool connected = false;
++
++    ~Instance() { teardown(); }
++
++    void teardown() {
++        if (!ctx) return;
++        if (connected) {
++            connected = false;
++            for (auto& fn : on_disconnect) call_fn(fn, 0, nullptr, "onDisconnect");
++            pump_jobs();
++        }
++        for (auto& v : on_connect) JS_FreeValue(ctx, v);
++        for (auto& v : on_disconnect) JS_FreeValue(ctx, v);
++        for (auto& v : on_state) JS_FreeValue(ctx, v);
++        for (auto& l : on_midi) JS_FreeValue(ctx, l.fn);
++        for (auto& t : timers) JS_FreeValue(ctx, t.fn);
++        on_connect.clear();
++        on_disconnect.clear();
++        on_state.clear();
++        on_midi.clear();
++        timers.clear();
++        JS_FreeContext(ctx);
++        ctx = nullptr;
++        if (rt) {
++            JS_FreeRuntime(rt);
++            rt = nullptr;
++        }
++    }
++
++    void pump_jobs() {
++        if (!rt) return;
++        JSContext* job_ctx = nullptr;
++        for (int n = 0; n < 64; ++n) {
++            int res = JS_ExecutePendingJob(rt, &job_ctx);
++            if (res == 0) break;
++            if (res < 0 && job_ctx) {
++                host->emit_log(manifest.id, "job exception: " + js_exception_string(job_ctx));
++                break;
++            }
++        }
++    }
++
++    void call_fn(JSValueConst fn, int argc, JSValueConst* argv, const char* where) {
++        if (!ctx || !JS_IsFunction(ctx, fn)) return;
++        JSValue r = JS_Call(ctx, fn, JS_UNDEFINED, argc, argv);
++        if (JS_IsException(r)) {
++            host->emit_log(manifest.id, std::string(where) + " exception: " + js_exception_string(ctx));
++        }
++        JS_FreeValue(ctx, r);
++    }
++
++    static Instance* self_of(JSContext* ctx) {
++        return static_cast<Instance*>(JS_GetContextOpaque(ctx));
++    }
++
++    static JSValue js_on_connect(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
++        auto* self = self_of(ctx);
++        if (argc >= 1 && JS_IsFunction(ctx, argv[0])) self->on_connect.push_back(JS_DupValue(ctx, argv[0]));
++        return JS_UNDEFINED;
++    }
++
++    static JSValue js_on_disconnect(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
++        auto* self = self_of(ctx);
++        if (argc >= 1 && JS_IsFunction(ctx, argv[0])) self->on_disconnect.push_back(JS_DupValue(ctx, argv[0]));
++        return JS_UNDEFINED;
++    }
++
++    static JSValue js_on_state(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
++        auto* self = self_of(ctx);
++        if (argc >= 1 && JS_IsFunction(ctx, argv[0])) self->on_state.push_back(JS_DupValue(ctx, argv[0]));
++        return JS_UNDEFINED;
++    }
++
++    static JSValue js_on_midi(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
++        auto* self = self_of(ctx);
++        if (argc >= 2 && JS_IsString(argv[0]) && JS_IsFunction(ctx, argv[1])) {
++            self->on_midi.push_back({js_to_string(ctx, argv[0]), JS_DupValue(ctx, argv[1])});
++        }
++        return JS_UNDEFINED;
++    }
++
++    static JSValue js_send_midi(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
++        auto* self = self_of(ctx);
++        if (argc < 2 || !JS_IsString(argv[0])) return JS_FALSE;
++        const std::string role = js_to_string(ctx, argv[0]);
++        auto it = self->matched.find(role);
++        if (it == self->matched.end() || it->second.output_address.empty()) return JS_FALSE;
++
++        OutboundMidi out;
++        out.address = it->second.output_address;
++        if (!extract_midi_bytes(ctx, argv[1], out.packet)) {
++            self->host->emit_log(self->manifest.id, "sendMidi(" + role + "): invalid or >256-byte payload");
++            return JS_FALSE;
++        }
++        self->host->enqueue_outbound(std::move(out));
++        return JS_TRUE;
++    }
++
++    static JSValue js_action(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
++        auto* self = self_of(ctx);
++        if (argc < 1 || !JS_IsString(argv[0])) return JS_UNDEFINED;
++        const std::string name = js_to_string(ctx, argv[0]);
++        JSValueConst arg = argc >= 2 ? argv[1] : JS_UNDEFINED;
++        Action a;
++        if (name == "knob_turn") {
++            a.kind = Action::Kind::KnobTurn;
++            a.layer = "page";
++            if (JS_IsObject(arg)) {
++                get_prop_int(ctx, arg, "index", a.index);
++                get_prop_int(ctx, arg, "delta", a.delta);
++                get_prop_bool(ctx, arg, "fine", a.fine);
++                get_prop_string(ctx, arg, "layer", a.layer);
++            }
++        } else if (name == "knob_set") {
++            a.kind = Action::Kind::KnobSet;
++            a.layer = "page";
++            if (JS_IsObject(arg)) {
++                get_prop_int(ctx, arg, "index", a.index);
++                get_prop_int(ctx, arg, "value", a.value);
++                get_prop_bool(ctx, arg, "fine", a.fine);
++                get_prop_string(ctx, arg, "layer", a.layer);
++            }
++        } else if (name == "wheel") {
++            a.kind = Action::Kind::Wheel;
++            if (JS_IsObject(arg)) {
++                get_prop_int(ctx, arg, "delta", a.delta);
++                get_prop_bool(ctx, arg, "shift", a.shift);
++            }
++        } else if (name == "press") {
++            a.kind = Action::Kind::Press;
++            a.down = true;
++            if (JS_IsObject(arg)) {
++                get_prop_string(ctx, arg, "control", a.control);
++                get_prop_bool(ctx, arg, "down", a.down);
++            }
++        } else if (name == "shift") {
++            a.kind = Action::Kind::Shift;
++            if (JS_IsObject(arg)) {
++                get_prop_bool(ctx, arg, "held", a.down);
++            }
++        } else {
++            self->host->emit_log(self->manifest.id, "unknown action: " + name);
++            return JS_UNDEFINED;
++        }
++        self->host->enqueue_action(std::move(a));
++        return JS_UNDEFINED;
++    }
++
++    static JSValue js_set_interval(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
++        auto* self = self_of(ctx);
++        if (argc < 2 || !JS_IsFunction(ctx, argv[1])) return JS_NewInt32(ctx, 0);
++        int64_t ms = 100;
++        if (JS_ToInt64(ctx, &ms, argv[0]) != 0) ms = 100;
++        uint64_t period = uint64_t(std::max<int64_t>(1, ms));
++        const int id = self->next_timer_id++;
++        const uint64_t now = self->host->current_now_ms_;
++        self->timers.push_back({id, period, now + period, JS_DupValue(ctx, argv[1])});
++        return JS_NewInt32(ctx, id);
++    }
++
++    static JSValue js_clear_interval(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
++        auto* self = self_of(ctx);
++        if (argc < 1) return JS_UNDEFINED;
++        int32_t id = 0;
++        if (JS_ToInt32(ctx, &id, argv[0]) != 0) return JS_UNDEFINED;
++        for (auto it = self->timers.begin(); it != self->timers.end(); ++it) {
++            if (it->id == int(id)) {
++                JS_FreeValue(ctx, it->fn);
++                self->timers.erase(it);
++                break;
++            }
++        }
++        return JS_UNDEFINED;
++    }
++
++    static JSValue js_notice(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
++        auto* self = self_of(ctx);
++        if (argc < 1) return JS_UNDEFINED;
++        std::string text = js_to_string(ctx, argv[0]);
++        if (!text.empty()) self->host->enqueue_notice(std::move(text));
++        return JS_UNDEFINED;
++    }
++
++    static JSValue js_now_ms(JSContext* ctx, JSValueConst, int, JSValueConst*) {
++        auto* self = self_of(ctx);
++        uint64_t now = self->host->current_now_ms_;
++        if (now == 0) now = monotonic_ms();
++        return JS_NewFloat64(ctx, double(now));
++    }
++
++    static JSValue js_log(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
++        auto* self = self_of(ctx);
++        std::string msg;
++        for (int i = 0; i < argc; ++i) {
++            if (i > 0) msg += ' ';
++            msg += js_to_string(ctx, argv[i]);
++        }
++        self->host->emit_log(self->manifest.id, msg);
++        return JS_UNDEFINED;
++    }
++
++    bool start(ControllerHost* owner, const ControllerManifest& m,
++               std::unordered_map<std::string, MatchedPort> ports) {
++        host = owner;
++        manifest = m;
++        matched = std::move(ports);
++        for (const auto& [role, mp] : matched) {
++            if (!mp.input_address.empty()) input_to_role[mp.input_address] = role;
++        }
++
++        std::string source;
++        if (!read_file_text(manifest.entry_path, source)) {
++            host->emit_log(manifest.id, "failed to read entry script: " + manifest.entry_path);
++            return false;
++        }
++
++        rt = JS_NewRuntime();
++        if (!rt) return false;
++        JS_SetMemoryLimit(rt, 8 * 1024 * 1024);
++        JS_SetMaxStackSize(rt, 256 * 1024);
++        ctx = JS_NewContext(rt);
++        if (!ctx) {
++            JS_FreeRuntime(rt);
++            rt = nullptr;
++            return false;
++        }
++        JS_SetContextOpaque(ctx, this);
++
++        JSValue global = JS_GetGlobalObject(ctx);
++        JSValue host_obj = JS_NewObject(ctx);
++
++        JSValue cfg = JS_ParseJSON(ctx, manifest.config_json.c_str(), manifest.config_json.size(), "controller.json#config");
++        if (JS_IsException(cfg)) {
++            JS_FreeValue(ctx, JS_GetException(ctx));
++            cfg = JS_NewObject(ctx);
++        }
++        JS_SetPropertyStr(ctx, host_obj, "config", cfg);
++        JS_SetPropertyStr(ctx, host_obj, "onConnect", JS_NewCFunction(ctx, js_on_connect, "onConnect", 1));
++        JS_SetPropertyStr(ctx, host_obj, "onDisconnect", JS_NewCFunction(ctx, js_on_disconnect, "onDisconnect", 1));
++        JS_SetPropertyStr(ctx, host_obj, "onMidi", JS_NewCFunction(ctx, js_on_midi, "onMidi", 2));
++        JS_SetPropertyStr(ctx, host_obj, "onState", JS_NewCFunction(ctx, js_on_state, "onState", 1));
++        JS_SetPropertyStr(ctx, host_obj, "sendMidi", JS_NewCFunction(ctx, js_send_midi, "sendMidi", 2));
++        JS_SetPropertyStr(ctx, host_obj, "action", JS_NewCFunction(ctx, js_action, "action", 2));
++        JS_SetPropertyStr(ctx, host_obj, "setInterval", JS_NewCFunction(ctx, js_set_interval, "setInterval", 2));
++        JS_SetPropertyStr(ctx, host_obj, "clearInterval", JS_NewCFunction(ctx, js_clear_interval, "clearInterval", 1));
++        JS_SetPropertyStr(ctx, host_obj, "notice", JS_NewCFunction(ctx, js_notice, "notice", 1));
++        JS_SetPropertyStr(ctx, host_obj, "nowMs", JS_NewCFunction(ctx, js_now_ms, "nowMs", 0));
++        JS_SetPropertyStr(ctx, host_obj, "log", JS_NewCFunction(ctx, js_log, "log", 1));
++        JS_SetPropertyStr(ctx, global, "host", host_obj);
++
++        // Minimal console.{log,warn,error} convenience forwarding to host.log.
++        JSValue console_obj = JS_NewObject(ctx);
++        JS_SetPropertyStr(ctx, console_obj, "log", JS_NewCFunction(ctx, js_log, "log", 1));
++        JS_SetPropertyStr(ctx, console_obj, "warn", JS_NewCFunction(ctx, js_log, "warn", 1));
++        JS_SetPropertyStr(ctx, console_obj, "error", JS_NewCFunction(ctx, js_log, "error", 1));
++        JS_SetPropertyStr(ctx, global, "console", console_obj);
++        JS_FreeValue(ctx, global);
++
++        JSValue eval_res = JS_Eval(ctx, source.c_str(), source.size(), manifest.entry_path.c_str(), JS_EVAL_TYPE_GLOBAL);
++        if (JS_IsException(eval_res)) {
++            host->emit_log(manifest.id, "eval exception: " + js_exception_string(ctx));
++            JS_FreeValue(ctx, eval_res);
++            teardown();
++            return false;
++        }
++        JS_FreeValue(ctx, eval_res);
++        pump_jobs();
++
++        // Fire onConnect({ ports: { <role>: true/false, ... } })
++        connected = true;
++        JSValue info = JS_NewObject(ctx);
++        JSValue ports_obj = JS_NewObject(ctx);
++        for (const auto& [role, mp] : matched) {
++            JS_SetPropertyStr(ctx, ports_obj, role.c_str(), JS_NewBool(ctx, mp.matched() ? 1 : 0));
++        }
++        JS_SetPropertyStr(ctx, info, "ports", ports_obj);
++        for (auto& fn : on_connect) {
++            JSValueConst args[1] = {info};
++            call_fn(fn, 1, args, "onConnect");
++        }
++        JS_FreeValue(ctx, info);
++        pump_jobs();
++        return true;
++    }
++
++    void dispatch_midi(const std::string& address, const MidiPacket& packet) {
++        if (!ctx || on_midi.empty() || packet.size == 0) return;
++        auto it = input_to_role.find(address);
++        if (it == input_to_role.end()) return;
++        const std::string& role = it->second;
++
++        bool interested = false;
++        for (const auto& l : on_midi) {
++            if (l.role == role || l.role == "*") { interested = true; break; }
++        }
++        if (!interested) return;
++
++        JSValue abuf = JS_NewArrayBufferCopy(ctx, packet.bytes.data(), packet.size);
++        JSValueConst ta_argv[3] = {abuf, JS_NewInt32(ctx, 0), JS_NewInt32(ctx, int32_t(packet.size))};
++        JSValue u8 = JS_NewTypedArray(ctx, 3, ta_argv, JS_TYPED_ARRAY_UINT8);
++        JS_FreeValue(ctx, abuf);
++        JSValue role_v = JS_NewString(ctx, role.c_str());
++
++        // Snapshot listeners by index in case a callback registers another.
++        const size_t count = on_midi.size();
++        for (size_t i = 0; i < count && i < on_midi.size(); ++i) {
++            if (on_midi[i].role == role || on_midi[i].role == "*") {
++                JSValue fn = JS_DupValue(ctx, on_midi[i].fn);
++                JSValueConst args[2] = {u8, role_v};
++                call_fn(fn, 2, args, "onMidi");
++                JS_FreeValue(ctx, fn);
++            }
++        }
++        JS_FreeValue(ctx, role_v);
++        JS_FreeValue(ctx, u8);
++        pump_jobs();
++    }
++
++    void fire_timers(uint64_t now_ms) {
++        if (!ctx || timers.empty()) return;
++        std::vector<int> due_ids;
++        for (const auto& t : timers) {
++            if (now_ms >= t.next_ms) due_ids.push_back(t.id);
++        }
++        for (int id : due_ids) {
++            JSValue fn = JS_UNDEFINED;
++            for (auto& t : timers) {
++                if (t.id == id && now_ms >= t.next_ms) {
++                    // Advance without burst catch-up after long pauses.
++                    t.next_ms = now_ms + t.period_ms;
++                    fn = JS_DupValue(ctx, t.fn);
++                    break;
++                }
++            }
++            if (!JS_IsUndefined(fn)) {
++                call_fn(fn, 0, nullptr, "setInterval");
++                JS_FreeValue(ctx, fn);
++                pump_jobs();
++            }
++        }
++    }
++
++    void push_state(const HostState& state) {
++        if (!ctx || on_state.empty()) return;
++        if (state_sent && !state_differs(last_state, state)) return;
++        last_state = state;
++        state_sent = true;
++
++        JSValue obj = build_state_object(ctx, state);
++        const size_t count = on_state.size();
++        for (size_t i = 0; i < count && i < on_state.size(); ++i) {
++            JSValue fn = JS_DupValue(ctx, on_state[i]);
++            JSValueConst args[1] = {obj};
++            call_fn(fn, 1, args, "onState");
++            JS_FreeValue(ctx, fn);
++        }
++        JS_FreeValue(ctx, obj);
++        pump_jobs();
++    }
++};
++
++// ---------------------------------------------------------------- ControllerHost
++
++ControllerHost::ControllerHost() = default;
++
++ControllerHost::~ControllerHost() {
++    shutdown();
++}
++
++void ControllerHost::set_log_sink(LogSink sink) {
++    std::lock_guard<std::mutex> lock(cb_lock_);
++    log_sink_ = std::move(sink);
++}
++
++void ControllerHost::set_wake_callback(WakeCallback wake) {
++    std::lock_guard<std::mutex> lock(cb_lock_);
++    wake_cb_ = std::move(wake);
++}
++
++void ControllerHost::set_controllers_dir(const std::string& dir) {
++    if (dir == controllers_dir_) return;
++    controllers_dir_ = dir;
++    rescan();
++}
++
++void ControllerHost::rescan() {
++    shutdown();
++    manifests_ = discover_controllers(controllers_dir_);
++    if (ports_known_) {
++        update_ports(last_ports_, current_now_ms_);
++    }
++}
++
++void ControllerHost::update_ports(const std::vector<PortInfo>& open_ports, uint64_t now_ms) {
++    current_now_ms_ = now_ms;
++    last_ports_ = open_ports;
++    ports_known_ = true;
++
++    auto map_same = [](const std::unordered_map<std::string, MatchedPort>& a,
++                       const std::unordered_map<std::string, MatchedPort>& b) {
++        if (a.size() != b.size()) return false;
++        for (const auto& [role, mp] : a) {
++            auto it = b.find(role);
++            if (it == b.end()) return false;
++            if (it->second.input_address != mp.input_address || it->second.output_address != mp.output_address) return false;
++        }
++        return true;
++    };
++
++    bool changed = false;
++    // Remove instances whose manifest disappeared or whose matched ports changed/vanished.
++    for (auto it = instances_.begin(); it != instances_.end();) {
++        const auto m_it = std::find_if(manifests_.begin(), manifests_.end(),
++                                       [&](const ControllerManifest& m) { return m.id == (*it)->manifest.id; });
++        if (m_it == manifests_.end()) {
++            it = instances_.erase(it);
++            changed = true;
++            continue;
++        }
++        auto now_matched = match_ports(*m_it, open_ports);
++        bool any = false;
++        for (const auto& [role, mp] : now_matched) {
++            (void)role;
++            if (mp.matched()) { any = true; break; }
++        }
++        if (!any || !map_same((*it)->matched, now_matched)) {
++            it = instances_.erase(it);
++            changed = true;
++            continue;
++        }
++        ++it;
++    }
++
++    // Attach manifests that now have at least one matched port and no running instance.
++    for (const auto& m : manifests_) {
++        bool already = std::any_of(instances_.begin(), instances_.end(),
++                                   [&](const std::unique_ptr<Instance>& inst) { return inst->manifest.id == m.id; });
++        if (already) continue;
++        auto matched = match_ports(m, open_ports);
++        bool any = false;
++        for (const auto& [role, mp] : matched) {
++            (void)role;
++            if (mp.matched()) { any = true; break; }
++        }
++        if (!any) continue;
++
++        auto inst = std::make_unique<Instance>();
++        if (inst->start(this, m, std::move(matched))) {
++            instances_.push_back(std::move(inst));
++            changed = true;
++        }
++    }
++
++    if (changed) rebuild_routing_tables();
++}
++
++void ControllerHost::tick(uint64_t now_ms, const HostState* state) {
++    current_now_ms_ = now_ms;
++
++    // 1. Drain inbound MIDI queue without holding lock while executing JS.
++    std::deque<InboundMidi> batch;
++    {
++        std::lock_guard<std::mutex> lock(in_lock_);
++        batch.swap(inbound_);
++    }
++    for (const auto& msg : batch) {
++        for (auto& inst : instances_) {
++            inst->dispatch_midi(msg.address, msg.packet);
++        }
++    }
++
++    // 2. Fire due JS interval timers.
++    for (auto& inst : instances_) {
++        inst->fire_timers(now_ms);
++    }
++
++    // 3. Push state diffs to onState listeners.
++    if (state) {
++        for (auto& inst : instances_) {
++            inst->push_state(*state);
++        }
++    }
++}
++
++void ControllerHost::shutdown() {
++    instances_.clear();
++    rebuild_routing_tables();
++    std::lock_guard<std::mutex> lock(in_lock_);
++    inbound_.clear();
++}
++
++size_t ControllerHost::active_count() const {
++    return instances_.size();
++}
++
++std::vector<std::string> ControllerHost::active_ids() const {
++    std::vector<std::string> ids;
++    ids.reserve(instances_.size());
++    for (const auto& inst : instances_) ids.push_back(inst->manifest.id);
++    return ids;
++}
++
++void ControllerHost::rebuild_routing_tables() {
++    std::vector<std::string> consumed;
++    std::vector<std::string> watched;
++    for (const auto& inst : instances_) {
++        for (const auto& [role, mp] : inst->matched) {
++            if (mp.input_address.empty()) continue;
++            if (std::find(watched.begin(), watched.end(), mp.input_address) == watched.end()) {
++                watched.push_back(mp.input_address);
++            }
++            const bool is_consumed = std::find(inst->manifest.consume_ports.begin(),
++                                               inst->manifest.consume_ports.end(), role) != inst->manifest.consume_ports.end();
++            if (is_consumed && std::find(consumed.begin(), consumed.end(), mp.input_address) == consumed.end()) {
++                consumed.push_back(mp.input_address);
++            }
++        }
++    }
++    std::lock_guard<std::mutex> lock(route_lock_);
++    consumed_inputs_ = std::move(consumed);
++    watched_inputs_ = std::move(watched);
++}
++
++bool ControllerHost::claims_input(const std::string& address) const {
++    std::lock_guard<std::mutex> lock(route_lock_);
++    return std::find(consumed_inputs_.begin(), consumed_inputs_.end(), address) != consumed_inputs_.end();
++}
++
++bool ControllerHost::on_midi(const std::string& address, const MidiPacket& packet) {
++    if (!packet.size) return false;
++    bool consumed = false;
++    bool watched = false;
++    {
++        std::lock_guard<std::mutex> lock(route_lock_);
++        consumed = std::find(consumed_inputs_.begin(), consumed_inputs_.end(), address) != consumed_inputs_.end();
++        watched = consumed || std::find(watched_inputs_.begin(), watched_inputs_.end(), address) != watched_inputs_.end();
++    }
++    if (watched) {
++        std::lock_guard<std::mutex> lock(in_lock_);
++        if (inbound_.size() >= max_inbound) inbound_.pop_front();
++        inbound_.push_back({address, packet});
++    }
++    return consumed;
++}
++
++bool ControllerHost::pop_outbound(OutboundMidi& out) {
++    std::lock_guard<std::mutex> lock(out_lock_);
++    if (outbound_.empty()) return false;
++    out = std::move(outbound_.front());
++    outbound_.pop_front();
++    return true;
++}
++
++bool ControllerHost::pop_action(Action& out) {
++    std::lock_guard<std::mutex> lock(out_lock_);
++    if (actions_.empty()) return false;
++    out = std::move(actions_.front());
++    actions_.pop_front();
++    return true;
++}
++
++bool ControllerHost::pop_notice(std::string& out) {
++    std::lock_guard<std::mutex> lock(out_lock_);
++    if (notices_.empty()) return false;
++    out = std::move(notices_.front());
++    notices_.pop_front();
++    return true;
++}
++
++void ControllerHost::enqueue_outbound(OutboundMidi msg) {
++    {
++        std::lock_guard<std::mutex> lock(out_lock_);
++        if (outbound_.size() >= max_outbound) outbound_.pop_front();
++        outbound_.push_back(std::move(msg));
++    }
++    WakeCallback wake;
++    {
++        std::lock_guard<std::mutex> lock(cb_lock_);
++        wake = wake_cb_;
++    }
++    if (wake) wake();
++}
++
++void ControllerHost::enqueue_action(Action action) {
++    {
++        std::lock_guard<std::mutex> lock(out_lock_);
++        if (actions_.size() >= max_actions) actions_.pop_front();
++        actions_.push_back(std::move(action));
++    }
++    WakeCallback wake;
++    {
++        std::lock_guard<std::mutex> lock(cb_lock_);
++        wake = wake_cb_;
++    }
++    if (wake) wake();
++}
++
++void ControllerHost::enqueue_notice(std::string text) {
++    {
++        std::lock_guard<std::mutex> lock(out_lock_);
++        if (notices_.size() >= max_notices) notices_.pop_front();
++        notices_.push_back(std::move(text));
++    }
++    WakeCallback wake;
++    {
++        std::lock_guard<std::mutex> lock(cb_lock_);
++        wake = wake_cb_;
++    }
++    if (wake) wake();
++}
++
++void ControllerHost::emit_log(const std::string& id, const std::string& message) {
++    LogSink sink;
++    {
++        std::lock_guard<std::mutex> lock(cb_lock_);
++        sink = log_sink_;
++    }
++    if (sink) sink(id, message);
++    else std::fprintf(stderr, "melodee: [controller:%s] %s\n", id.c_str(), message.c_str());
++}
++
++} // namespace melodee::controllers
+diff --git a/src/melodee/controllers/controller_host.h b/src/melodee/controllers/controller_host.h
+new file mode 100644
+index 0000000..5b932c6
+--- /dev/null
++++ b/src/melodee/controllers/controller_host.h
+@@ -0,0 +1,211 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
++#pragma once
++#include "surface/midi.h"
++#include <array>
++#include <cstdint>
++#include <deque>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++// QuickJS external controller plugin host (Melodee/Controllers/*/controller.json).
++//
++// Pure C++17 + QuickJS engine with zero JUCE/ALSA/DRM dependencies so it builds
++// and runs in standalone host unit tests on macOS and Linux as well as inside
++// Melodee OS on ARM64 Linux.
++//
++// Thread boundary:
++// - MIDI thread: calls `claims_input()` / `on_midi()`, `pop_outbound()`,
++//   `pop_action()`, `pop_notice()`. Never executes JavaScript.
++// - Service / host tick thread: calls `set_controllers_dir()`, `rescan()`,
++//   `update_ports()`, `tick()`, `shutdown()`. Owns all QuickJS runtimes.
++namespace melodee::controllers {
++
++struct PortInfo {
++    std::string address;
++    std::string card;
++    std::string name;
++    std::string driver;
++    bool input = false;
++    bool output = false;
++    bool surface = false;
++};
++
++struct PortRule {
++    std::vector<std::string> match;
++    int fallback_index = -1;
++};
++
++struct ControllerManifest {
++    int api_version = 0;
++    std::string id;
++    std::string name;
++    std::string entry = "driver.js";
++    std::string dir;
++    std::string entry_path;
++    std::unordered_map<std::string, PortRule> ports;
++    std::vector<std::string> consume_ports;
++    std::string config_json = "{}";
++};
++
++struct MatchedPort {
++    std::string input_address;
++    std::string output_address;
++    bool matched() const { return !input_address.empty() || !output_address.empty(); }
++};
++
++struct KnobState {
++    int index = 0;
++    std::string label;
++    std::string short_label;
++    std::string value;
++    float fill = 0.0f;
++    bool bipolar = false;
++    bool active = false;
++};
++
++struct PadState {
++    int index = 0;
++    bool active = false;
++    bool populated = false;
++    bool muted = false;
++    uint32_t color = 0;
++};
++
++struct HostState {
++    int track_index = 0;
++    std::string track_name;
++    uint32_t track_color = 0;
++    std::string page_name;
++    std::string stage_name;
++    double bpm = 120.0;
++    bool playing = false;
++    bool recording = false;
++    bool shift = false;
++    int pad_bank = 0;
++    std::string knob_mode = "cards";
++    std::array<KnobState, 8> knobs {};
++    int touched_knob = -1;
++    uint32_t touched_age_ms = 0;
++    std::array<PadState, 16> pads {};
++};
++
++struct Action {
++    enum class Kind : uint8_t { None, KnobTurn, KnobSet, Wheel, Press, Shift };
++    Kind kind = Kind::None;
++    int index = 0;
++    int delta = 0;
++    int value = 0;
++    bool fine = false;
++    bool shift = false;
++    bool down = false;
++    std::string layer;
++    std::string control;
++};
++
++struct OutboundMidi {
++    std::string address;
++    MidiPacket packet;
++};
++
++// Case-insensitive substring check and port matcher (exposed for unit tests).
++bool contains_icase(const std::string& haystack, const std::string& needle);
++std::unordered_map<std::string, MatchedPort> match_ports(
++    const ControllerManifest& manifest, const std::vector<PortInfo>& open_ports);
++std::vector<ControllerManifest> discover_controllers(const std::string& controllers_dir);
++bool state_differs(const HostState& a, const HostState& b);
++
++class ControllerHost {
++public:
++    using LogSink = std::function<void(const std::string& id, const std::string& message)>;
++    using WakeCallback = std::function<void()>;
++
++    ControllerHost();
++    ~ControllerHost();
++    ControllerHost(const ControllerHost&) = delete;
++    ControllerHost& operator=(const ControllerHost&) = delete;
++
++    // Optional log and MIDI-thread wake callbacks.
++    void set_log_sink(LogSink sink);
++    void set_wake_callback(WakeCallback wake);
++
++    // Service thread: set or change the `<card>/Melodee/Controllers` directory.
++    void set_controllers_dir(const std::string& dir);
++    void rescan();
++    const std::vector<ControllerManifest>& manifests() const { return manifests_; }
++
++    // Service thread: reconcile currently open MIDI ports against discovered manifests.
++    // Attaches newly matched controllers (runs script + onConnect) and detaches gone ones.
++    void update_ports(const std::vector<PortInfo>& open_ports, uint64_t now_ms);
++
++    // Service thread: drain inbound MIDI, fire due JS timers, push changed HostState.
++    void tick(uint64_t now_ms, const HostState* state = nullptr);
++
++    // Service thread: cleanly call onDisconnect and release all QuickJS runtimes.
++    void shutdown();
++
++    // Active controller count (service thread / diagnostics).
++    size_t active_count() const;
++    std::vector<std::string> active_ids() const;
++
++    // --- RT-safe MIDI thread methods (never execute JS) ---
++
++    // True if `address` is in any active controller's `consume_ports`.
++    bool claims_input(const std::string& address) const;
++
++    // Enqueues inbound MIDI for any active controller watching `address`.
++    // Returns true if `address` is claimed (`consume_ports`) and must be dropped from MidiIo.
++    bool on_midi(const std::string& address, const MidiPacket& packet);
++
++    // Drain outbound MIDI packets, shell actions, and header notices.
++    bool pop_outbound(OutboundMidi& out);
++    bool pop_action(Action& out);
++    bool pop_notice(std::string& out);
++
++private:
++    struct Instance;
++    struct InboundMidi {
++        std::string address;
++        MidiPacket packet;
++    };
++
++    static constexpr size_t max_inbound = 512;
++    static constexpr size_t max_outbound = 512;
++    static constexpr size_t max_actions = 256;
++    static constexpr size_t max_notices = 32;
++
++    void rebuild_routing_tables();
++    void enqueue_outbound(OutboundMidi msg);
++    void enqueue_action(Action action);
++    void enqueue_notice(std::string text);
++    void emit_log(const std::string& id, const std::string& message);
++
++    std::string controllers_dir_;
++    std::vector<ControllerManifest> manifests_;
++    std::vector<std::unique_ptr<Instance>> instances_;
++    std::vector<PortInfo> last_ports_;
++    bool ports_known_ = false;
++    uint64_t current_now_ms_ = 0;
++
++    mutable std::mutex route_lock_;
++    std::vector<std::string> consumed_inputs_;
++    std::vector<std::string> watched_inputs_;
++
++    mutable std::mutex in_lock_;
++    std::deque<InboundMidi> inbound_;
++
++    mutable std::mutex out_lock_;
++    std::deque<OutboundMidi> outbound_;
++    std::deque<Action> actions_;
++    std::deque<std::string> notices_;
++
++    mutable std::mutex cb_lock_;
++    LogSink log_sink_;
++    WakeCallback wake_cb_;
++};
++
++} // namespace melodee::controllers
+diff --git a/src/melodee/melodee_app.cpp b/src/melodee/melodee_app.cpp
+index aacc845..4d51425 100644
+--- a/src/melodee/melodee_app.cpp
++++ b/src/melodee/melodee_app.cpp
+@@ -78,7 +78,11 @@ void stop_stock_web_server() {
+ 
+ 
+ // Screen Mirror's thread is the runtime's: its rule (usb_lease()) reads what goes next.
+-MelodeeApp::~MelodeeApp() { set_mirror_access({}); }
++MelodeeApp::~MelodeeApp() {
++    shell.set_controller_filter({});
++    controllers.shutdown();
++    set_mirror_access({});
++}
+ 
+ MelodeeApp::MelodeeApp()
+     : shell(host), library(host), plugins(host), printer(&library), frame(std::make_unique<melodee::Snapshot>()) {
+@@ -114,6 +118,10 @@ MelodeeApp::MelodeeApp()
+     // MIDI played by hand goes out as the audio thread emits it, not at the MIDI loop's next pass.
+     host.set_hand_waker([](void* app) { static_cast<MelodeeApp*>(app)->session().wake_midi(); }, this);
+     shell.context().live_wake = [this] { session().wake_midi(); };
++    controllers.set_wake_midi([this] { session().wake_midi(); });
++    shell.set_controller_filter([this](const MidiPortInfo& port, const MidiPacket& packet) {
++        return controllers.on_midi(port, packet);
++    });
+     // The card's settings now, not first on the service thread: the runtime opens the audio device with
+     // audio_format() as it starts, and Settings' rate from that first open spares a reopen moments later
+     // (the codec powered down and up again, its mute shut a second, and the USB-C gadget rebound twice).
+@@ -277,6 +285,7 @@ void MelodeeApp::midi_output(MidiOutput& out, Clock::time_point now) {
+         { std::lock_guard<std::mutex> lock(machine.usb_lock); names = machine.usb_cards; }
+         shell.usb_cards(names, now_ms());
+     }
++    controllers.pump_midi(shell, out, now_ms());
+     shell.midi_output(out, now, now_ms());
+ }
+ 
+@@ -362,6 +371,7 @@ void MelodeeApp::lights(SurfaceLights& lights, Clock::time_point) {
+     console.tick(now_ms()); // held keys repeat, held sticks scroll
+     move_layer.tick(now_ms()); // the Move's holds that came due
+     shell.lights(lights, now_ms());
++    controllers.publish_pads(shell.pads_lit());
+ }
+ 
+ void MelodeeApp::move_lights(MoveLights& lights, Clock::time_point) { move_layer.lights(lights, now_ms()); }
+@@ -724,6 +734,7 @@ MelodeeApp::Shows MelodeeApp::prepare_screen(uint32_t now) {
+         m.usb_out_peak = host_out_peak.exchange(0, std::memory_order_relaxed);
+     }
+     show_track_colours(frame->project); // issue 69: the colour each track shows, as this frame's project has them
++    controllers.publish_snapshot(*frame, now);
+     ui::use_palette(frame->ui.settings.palette); // Settings > SCREEN: the colours and the face this frame is drawn in
+     ui::use_face(ui::palette().face >= 0 ? unsigned(ui::palette().face) : frame->ui.settings.font); // LCD sets its own
+     return Shows::Page;
+@@ -877,6 +888,7 @@ void MelodeeApp::service(Hardware& hardware) {
+         store.service(hardware);
+     }
+     modules_service(hardware);
++    controllers.service(hardware, library.card(), now_ms());
+     // POWER OFF on the Exit sheet, once the project is saved; if the MPC will not turn off, the stock app instead. A
+     // device whose power key asks (Ableton Move) is answered yes, and turns itself off.
+     if (shell.powering_off() && !power_off_asked) {
+@@ -1060,7 +1072,7 @@ std::string MelodeeApp::status() const {
+          // The Move layer (melodee/move/): the last job it did, and the table's jobs it does not do yet.
+          + " melodee_move_job=" + move_layer.last_job() + " melodee_move_missing=" + std::to_string(move_layer.jobs_missing())
+          + " melodee_move_missing_last=" + move_layer.last_missing() + " melodee_move_bank=" + std::to_string(move_layer.bank()) + " melodee_exit=" + (shell.exit_shown() ? "1" : "0") + " melodee_voice=" + std::string(melodee::device_voice().state ? melodee::device_voice().state() : "none") + "/" + std::to_string(melodee::device_voice().said ? melodee::device_voice().said() : 0u) + " melodee_move_now=" + std::to_string(move_now_seen.load()) + " melodee_move_direct=" + std::to_string(host.notes_handed()) + "/" + std::to_string(host.handed_matched())
+-         + " " + shell.summary();
++         + " " + controllers.status() + " " + shell.summary();
+ }
+ 
+ // Updates from the card (shell/update.h), using the base's drivers/sd_update.h and install/sd-update.sh.
+diff --git a/src/melodee/melodee_app.h b/src/melodee/melodee_app.h
+index e91a006..aa46b3e 100644
+--- a/src/melodee/melodee_app.h
++++ b/src/melodee/melodee_app.h
+@@ -3,6 +3,7 @@
+ #pragma once
+ #include "melodee/console/console.h"
+ #include "melodee/console/frame.h"
++#include "melodee/controllers/controller_bridge.h"
+ #include "melodee/move/move_layer.h"
+ #include "melodee/shell/screen_reader.h"
+ #include "melodee/move_screens/screen.h"
+@@ -78,6 +79,7 @@ private:
+     melodee::Shell shell;
+     melodee::console::Console console {shell}; // a game controller's NAV and LIVE (melodee/console/), on the shell
+     melodee::move::MoveLayer move_layer {shell}; // Ableton Move's controls (melodee/move/), on the shell
++    melodee::controllers::ControllerBridge controllers; // external USB MIDI controller plugins (Melodee/Controllers/)
+     std::atomic<bool> console_home {false};    // the screen found a panel with room: the MIDI thread opens the home once
+     bool console_homed = false;                // screen thread: asked already
+     melodee::SampleLibrary library; // service thread: files on the card
+diff --git a/src/melodee/pages/overlays.cpp b/src/melodee/pages/overlays.cpp
+index 97f95b3..c1151ac 100644
+--- a/src/melodee/pages/overlays.cpp
++++ b/src/melodee/pages/overlays.cpp
+@@ -5,6 +5,7 @@
+ // rates, the Shift + K cards while Shift is held, and the Exit sheet after a
+ // short press of Power; and over all of them the place bar.
+ #include "melodee/pages/pages.h"
++#include "melodee/move_screens/common.h"
+ #include "melodee/shell/screen_view.h"
+ #include "melodee/shell/key_marks.h"
+ #include "melodee/shell/levels_keys.h"
+@@ -24,6 +25,7 @@
+ #include "melodee/shell/pattern_name.h"
+ #include "melodee/shell/notice.h"
+ #include <algorithm>
++#include <cmath>
+ #include <cstring>
+ 
+ namespace melodee {
+@@ -80,7 +82,10 @@ void draw_overlays(Paint& p, const Snapshot& s) {
+         (s.track().engine == EngineKind::Sampler ? pads_page : keys_page).draw(p, s);
+     }
+     if (!sheet && s.ui.ask != UiState::Ask::None) draw_ask_sheet(p, s); // B1 Cancel / B3 Do it before an erase
+-    if (!sheet && s.ui.ask == UiState::Ask::None && !tracks && !seq && !sound) draw_fader_header(p, s);
++    if (!sheet && s.ui.ask == UiState::Ask::None && !tracks && !seq && !sound) {
++        draw_fader_header(p, s);
++        draw_controller_knob_header(p, s);
++    }
+     // 16 Levels' FILE or SET (shell/levels_keys.h), or, while it is held with Chords on, what each pad plays.
+     if (!sheet && !tracks && !seq && !sound && s.ui.ask == UiState::Ask::None && !s.ui.menu) {
+         if (s.ui.colour_sheet) draw_colour_sheet(p, s);
+@@ -176,6 +181,69 @@ void draw_fader_header(Paint& p, const Snapshot& s) {
+     header(p, h);
+ }
+ 
++// An external controller plugin turned a knob (controllers/controller_bridge.h):
++// flash [K#] PARAM  VALUE + a crisp 2 px fill bar along the Header for 1500 ms.
++void draw_controller_knob_header(Paint& p, const Snapshot& s) {
++    if (app_look().header) return;
++    if (s.ui.controller_knob < 0 || !s.ui.controller_knob_at || s.now < s.ui.controller_knob_at ||
++        s.now - s.ui.controller_knob_at >= 1500)
++        return;
++
++    juce::String param;
++    juce::String val;
++    float fill = 0.0f;
++    bool bipolar = false;
++
++    if (s.ui.controller_knob_label[0]) {
++        param = juce::String::fromUTF8(s.ui.controller_knob_label);
++        val = juce::String::fromUTF8(s.ui.controller_knob_value);
++        fill = std::clamp(s.ui.controller_knob_fill, 0.0f, 1.0f);
++        bipolar = s.ui.controller_knob_bipolar;
++    } else {
++        const auto t = move_screens::touched(s);
++        if (t.knob > 0) {
++            param = t.card.label;
++            val = t.card.value + (t.card.unit.isNotEmpty() ? " " + t.card.unit : juce::String());
++            fill = std::clamp(t.card.fill, 0.0f, 1.0f);
++            bipolar = t.card.bipolar;
++        } else {
++            const auto cells = move_screens::knob_cells(s);
++            const auto& cell = cells[size_t(s.ui.controller_knob) % cells.size()];
++            if (!cell.bound) return;
++            param = juce::String::fromUTF8(cell.label.c_str());
++            val = juce::String::fromUTF8(cell.value.c_str());
++            fill = std::clamp(cell.fill, 0.0f, 1.0f);
++            bipolar = cell.bipolar;
++        }
++    }
++
++    auto c = colour_of(s);
++    Header h = header_of(s);
++    h.left.clear();
++    juce::String tag = "K" + juce::String(int(s.ui.controller_knob) + 1);
++    if (param.isNotEmpty()) tag += " " + param.toUpperCase();
++    h.left.push_back(chip(Icon::Knob, tag, c));
++    if (val.isNotEmpty()) h.left.push_back(label(val, colour::text));
++    auto tr = tag_of(s, s.ui.track);
++    tr.engine = {}; tr.text = {};
++    h.right.push_back(tr);
++    p.fill(0, zone::header_y, zone::width, zone::header_h, colour::bg);
++    header(p, h);
++
++    // Thin fill/bipolar gauge along the bottom edge of the header.
++    const float bx = zone::pad;
++    const float bw = zone::width - 2 * zone::pad;
++    const float by = zone::header_y + zone::header_h - 2.0f;
++    p.fill(bx, by, bw, 2.0f, colour::line, 1.0f);
++    if (bipolar) {
++        const float mid = bx + bw * 0.5f;
++        const float at = bx + bw * fill;
++        p.fill(std::min(mid, at), by, std::max(2.0f, std::abs(at - mid)), 2.0f, c, 1.0f);
++    } else if (fill > 0.0f) {
++        p.fill(bx, by, std::max(2.0f, bw * fill), 2.0f, c, 1.0f);
++    }
++}
++
+ // Over the header: copying a pad (until it is done), or for a moment what
+ // an undo, redo, delete or copy did.
+ // A soft key that steps through several pages: their names under the key for a moment after a press, the open
+diff --git a/src/melodee/pages/page.h b/src/melodee/pages/page.h
+index fe13134..186fa42 100644
+--- a/src/melodee/pages/page.h
++++ b/src/melodee/pages/page.h
+@@ -46,6 +46,7 @@ void draw_loading_sheet(ui::Paint& p, const Snapshot& s); // a project loading:
+ void draw_ask_sheet(ui::Paint& p, const Snapshot& s);  // a question before an erase (shell/ask.cpp)
+ void draw_notice(ui::Paint& p, const Snapshot& s);     // copying a pad, or what an undo did
+ void draw_fader_header(ui::Paint& p, const Snapshot& s); // for a moment after the fader moves: what it drives, when no K card shows it
++void draw_controller_knob_header(ui::Paint& p, const Snapshot& s); // for 1500 ms after an external controller turns a knob: [K#] PARAM VALUE + fill bar
+ void draw_name_sheet(ui::Paint& p, const Snapshot& s); // while ui.name is open
+ void draw_sampler_map(ui::Paint& p, const Snapshot& s); // the sampler pages' map (Push), parity phase 10
+ void draw_place_bar(ui::Paint& p, const Snapshot& s);   // where the music is, last of all (shell/place_bar.h)
+diff --git a/src/melodee/shell/lights.cpp b/src/melodee/shell/lights.cpp
+index e1670f0..d73b409 100644
+--- a/src/melodee/shell/lights.cpp
++++ b/src/melodee/shell/lights.cpp
+@@ -400,6 +400,7 @@ void Shell::lights(SurfaceLights& lights, uint32_t now) {
+         if (v.settings_read) {
+             ui_.settings.read(v.settings); settings_loaded = true; context_.send_click(); context_.send_repeat_velocity(); context_.send_mute_kind(); context_.send_slice_fade();
+             main_volume_from_settings();
++            apply_usb_host_boot();
+             if (ui_.settings.usage_log) context_.usage.start(now, (long long)std::time(nullptr), melodee_version(), ui_.settings.full_features);
+         }
+     }
+diff --git a/src/melodee/shell/midi_io.cpp b/src/melodee/shell/midi_io.cpp
+index 0c2f32b..ba18421 100644
+--- a/src/melodee/shell/midi_io.cpp
++++ b/src/melodee/shell/midi_io.cpp
+@@ -149,6 +149,7 @@ void Context::reset_settings() {
+ void MidiIo::receive(Context& c, const MidiPortInfo& port, const MidiPacket& packet) {
+     const auto& config = c.ui.settings.midi;
+     if (!packet.size || port.surface) return;
++    if (controller_filter && controller_filter(port, packet)) return;
+     // MIDI Config's port leads the selected track, the clocks, Thru and program changes; a track with a channel of its
+     // own listens on its own input (Track::midi_in); Remote listens everywhere.
+     const bool config_port = port_is(config.port, port.driver, port.surface);
+diff --git a/src/melodee/shell/midi_io.h b/src/melodee/shell/midi_io.h
+index 22c3be2..4611ca7 100644
+--- a/src/melodee/shell/midi_io.h
++++ b/src/melodee/shell/midi_io.h
+@@ -10,6 +10,7 @@
+ #include <atomic>
+ #include <chrono>
+ #include <cstdint>
++#include <functional>
+ #include <string>
+ #include <vector>
+ 
+@@ -39,6 +40,10 @@ class EngineHost;
+ class MidiIo {
+ public:
+     using Clock = std::chrono::steady_clock;
++    using ControllerFilter = std::function<bool(const MidiPortInfo&, const MidiPacket&)>;
++    // Optional external controller filter (controllers/controller_bridge.h): when it returns true,
++    // the packet came from a claimed `consume_ports` input and is dropped from MidiIo::receive().
++    void set_controller_filter(ControllerFilter fn) { controller_filter = std::move(fn); }
+     void receive(Context& c, const MidiPortInfo& port, const MidiPacket& packet); // MIDI thread
+     void lost(Context& c);                                                       // an input went away
+     void pump(Context& c, MidiOutput& out, Clock::time_point now);               // every pass of the MIDI loop
+@@ -101,6 +106,7 @@ private:
+     bool mtc_playing = false, mtc_taken = false, mtc_held = false;
+     std::atomic<bool> mtc_leads {false};
+     std::atomic<unsigned> mtc_state {0}, mtc_rate {25}, mtc_code {0}, mtc_jumps {0};
++    ControllerFilter controller_filter;
+ };
+ 
+ } // namespace melodee
+diff --git a/src/melodee/shell/settings.h b/src/melodee/shell/settings.h
+index b2016f5..309ed1f 100644
+--- a/src/melodee/shell/settings.h
++++ b/src/melodee/shell/settings.h
+@@ -173,6 +173,8 @@ struct Settings {
+     // USB-C port role: 0 off = gadget (peripheral, as the stock app) and 1 on = host. Changed in Settings'
+     // SYSTEM door: and the new role is applied at once (shell/usb_host.cpp).
+     uint8_t usb_port = 0;
++    // Opt-in persistence for USB host mode at boot (off by default, written as usb_host_boot=1 in Melodee/settings).
++    bool usb_host_boot = false;
+     // The USB DEVICE page (SYSTEM, DEVICES, Push): the audio device in use on the port while it is a USB host, and its
+     // three cards: where the main mix plays (0 the jacks, 1 the device, 2 both), the device's out level after MAIN
+     // VOLUME (-24..+6 dB) and the gain on what it sends in (-24..+24 dB). Kept per device name (usb_dev_kept, the
+@@ -628,6 +630,7 @@ struct Settings {
+             << "\nscreen_mirror=" << int(mirror) << "\nmirror_size=" << int(mirror_size) << "\nmirror_fps=" << int(mirror_fps)
+             << "\nfile_sharing_on=" << int(file_sharing) << "\nscreensaver=" << int(screensaver) << "\nscreensaver_art=" << int(saver_cover) << "\nshelf_order=" << int(shelf_order)
+             << "\nscale_keys=" << int(scale_keys) << '\n';
++        if (usb_host_boot) out << "usb_host_boot=1\n";
+         if (stock_levels_scale) out << "stock_levels_scale=" << int(stock_levels_scale) << '\n';
+         if (stock_levels_origin != 3) out << "stock_levels_origin=" << int(stock_levels_origin) << '\n';
+         if (!stock_fader_on) out << "stock_fader_on=0\n";
+@@ -760,6 +763,7 @@ struct Settings {
+             else if (key == "mirror_size") mirror_size = uint8_t(std::clamp(value, 0, int(ScreenMirror::size_count) - 1)); // 1920 x 1440 and up: 1280 x 960
+             else if (key == "mirror_fps") mirror_fps = value >= 60 ? 60 : 30;
+             else if (key == "scale_keys") scale_keys = value != 0;
++            else if (key == "usb_host_boot") usb_host_boot = value != 0;
+             else if (key == "stock_levels_scale") stock_levels_scale = uint8_t(std::clamp(value, 0, 18));
+             else if (key == "stock_fader_on") stock_fader_on = value != 0;
+             else if (key == "stock_fader_target") stock_fader_target = uint8_t(std::clamp(value, 0, 6));
+diff --git a/src/melodee/shell/shell.cpp b/src/melodee/shell/shell.cpp
+index c9b8d1e..8401a76 100644
+--- a/src/melodee/shell/shell.cpp
++++ b/src/melodee/shell/shell.cpp
+@@ -104,6 +104,14 @@ void Shell::start_settings(const std::string& text) {
+     ui_.settings.read(text);
+     main_volume_from_settings();
+     want_audio_format();
++    apply_usb_host_boot();
++}
++
++void Shell::apply_usb_host_boot() {
++    if (!ui_.settings.usb_host_boot || usb_host_boot_applied) return;
++    usb_host_boot_applied = true;
++    ui_.settings.usb_port = 1;
++    context_.apply_usb_port();
+ }
+ 
+ void Shell::main_volume_to(uint8_t value, uint32_t now) {
+diff --git a/src/melodee/shell/shell.h b/src/melodee/shell/shell.h
+index 461a796..deb60a5 100644
+--- a/src/melodee/shell/shell.h
++++ b/src/melodee/shell/shell.h
+@@ -85,6 +85,10 @@ public:
+     Binding console_knob(unsigned n, bool& on);
+     bool console_knob_turn(unsigned n, int steps, bool fine, uint32_t now_ms);
+     // MIDI thread (parity phase 9, shell/midi_io.cpp): MIDI in from an external port, its loss, and the timed output.
++    void set_controller_filter(MidiIo::ControllerFilter fn) {
++        std::lock_guard<std::mutex> guard(lock);
++        midi_io.set_controller_filter(std::move(fn));
++    }
+     void midi(const MidiPortInfo& port, const MidiPacket& packet, uint32_t now_ms);
+     void midi_lost();
+     void midi_output(MidiOutput& out, MidiIo::Clock::time_point now, uint32_t now_ms);
+@@ -294,6 +298,8 @@ private:
+     MidiIo midi_io;
+     unsigned store_seen = ~0u, settings_seen = ~0u, sounds_seen = ~0u;
+     bool settings_loaded = false;
++    bool usb_host_boot_applied = false;
++    void apply_usb_host_boot();
+     bool open_seq_ = false; // the project just loaded was saved in SEQ (issue 201)
+     int leave_after_save = -1; // the save (its number, Context::save_state(); 0 none) to wait for before leaving; -1 not leaving
+     bool off_after_save = false; // and then turn the MPC off instead of starting the stock app
+diff --git a/src/melodee/shell/ui_state.h b/src/melodee/shell/ui_state.h
+index caf7bd6..8007fd6 100644
+--- a/src/melodee/shell/ui_state.h
++++ b/src/melodee/shell/ui_state.h
+@@ -766,6 +766,13 @@ struct UiState {
+     // A knob of a page where all eight turn a value (pad_play_knobs(), shell/bindings.h): the last turned, 0-7, and when.
+     int8_t knob_turned = -1;
+     uint32_t knob_turned_at = 0;
++    // External controller plugin knob feedback (controllers/controller_bridge.h): shown in the 320x240 header for 1500 ms.
++    int8_t controller_knob = -1;
++    uint32_t controller_knob_at = 0;
++    char controller_knob_label[24] {};
++    char controller_knob_value[24] {};
++    float controller_knob_fill = 0.0f;
++    bool controller_knob_bipolar = false;
+     // Record's input rows for a device's wheel (shell/input_rows.h): the row in hand (source, gain, monitor, start,
+     // length), and whether the wheel turns its value (gain and start, after a push) instead of moving.
+     uint8_t record_row = 0;
+diff --git a/tests/controllers.cpp b/tests/controllers.cpp
+new file mode 100644
+index 0000000..109479e
+--- /dev/null
++++ b/tests/controllers.cpp
+@@ -0,0 +1,494 @@
++// SPDX-License-Identifier: AGPL-3.0-only
++// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
++// Host unit tests + real Akai MPK Mini IV driver.js E2E test for
++// src/melodee/controllers/controller_host.{h,cpp} (QuickJS 2025-04-26).
++#include "melodee/controllers/controller_host.h"
++#include "melodee/shell/settings.h"
++#include "melodee/shell/ui_state.h"
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <fstream>
++#include <iostream>
++#include <string>
++#include <type_traits>
++#include <vector>
++
++static_assert(std::is_trivially_copyable_v<melodee::UiState>,
++              "UiState must remain trivially copyable with controller_knob fields");
++
++using namespace melodee::controllers;
++
++namespace {
++
++int g_checks = 0;
++int g_failures = 0;
++
++void check(bool cond, const std::string& msg) {
++    ++g_checks;
++    if (!cond) {
++        ++g_failures;
++        std::cerr << "FAIL: " << msg << "\n";
++    }
++}
++
++void write_text(const std::filesystem::path& path, const std::string& content) {
++    std::filesystem::create_directories(path.parent_path());
++    std::ofstream out(path, std::ios::binary | std::ios::trunc);
++    out << content;
++}
++
++MidiPacket make_packet(std::initializer_list<uint8_t> bytes) {
++    MidiPacket p;
++    for (uint8_t b : bytes) {
++        if (p.size < p.bytes.size()) p.bytes[p.size++] = b;
++    }
++    return p;
++}
++
++std::vector<OutboundMidi> drain_outbound(ControllerHost& host) {
++    std::vector<OutboundMidi> out;
++    OutboundMidi m;
++    while (host.pop_outbound(m)) out.push_back(std::move(m));
++    return out;
++}
++
++std::vector<Action> drain_actions(ControllerHost& host) {
++    std::vector<Action> out;
++    Action a;
++    while (host.pop_action(a)) out.push_back(std::move(a));
++    return out;
++}
++
++std::vector<std::string> drain_notices(ControllerHost& host) {
++    std::vector<std::string> out;
++    std::string s;
++    while (host.pop_notice(s)) out.push_back(std::move(s));
++    return out;
++}
++
++bool has_sysex_cmd(const std::vector<OutboundMidi>& pkts, const std::string& addr, uint8_t cmd) {
++    for (const auto& m : pkts) {
++        if (!addr.empty() && m.address != addr) continue;
++        if (m.packet.size >= 6 && m.packet.bytes[0] == 0xF0 && m.packet.bytes[1] == 0x47 &&
++            m.packet.bytes[3] == 0x5D && m.packet.bytes[4] == cmd &&
++            m.packet.bytes[m.packet.size - 1] == 0xF7) {
++            return true;
++        }
++    }
++    return false;
++}
++
++// ---------------------------------------------------------------------------
++// Suite 1: Core ControllerHost unit tests
++// ---------------------------------------------------------------------------
++void test_core_host(const std::filesystem::path& tmp_dir) {
++    const auto root = tmp_dir / "controllers_core";
++
++    // Valid plugin
++    write_text(root / "mock-ctrl" / "controller.json", R"({
++      "api_version": 1,
++      "id": "mock-ctrl",
++      "name": "Mock Controller",
++      "ports": {
++        "midi":   { "match": ["MockDev", "MIDI"],   "fallback_index": 0 },
++        "daw":    { "match": ["MockDev", "DAW"],    "fallback_index": 1 },
++        "plugin": { "match": ["MockDev", "Plugin"], "fallback_index": 2 }
++      },
++      "consume_ports": ["daw", "plugin"],
++      "config": { "greeting": "hi-melodee", "tickMs": 500 }
++    })");
++
++    write_text(root / "mock-ctrl" / "driver.js", R"(
++      "use strict";
++      let timerId = 0;
++      let ticks = 0;
++      host.onConnect(function(info) {
++        host.log("connected:" + host.config.greeting + ":daw=" + info.ports.daw + ":midi=" + info.ports.midi);
++        host.sendMidi("daw", [0xF0, 0x7E, 0x7F, 0x06, 0x01, 0xF7]);
++        timerId = host.setInterval(host.config.tickMs, function() {
++          ticks++;
++          host.sendMidi("plugin", new Uint8Array([0xB0, 0x7F, ticks & 0x7F]));
++          if (ticks === 2) host.clearInterval(timerId);
++        });
++      });
++      host.onMidi("daw", function(bytes, role) {
++        if (bytes instanceof Uint8Array && bytes.length === 3 && bytes[0] === 0xB0 && bytes[1] === 24) {
++          const delta = bytes[2] < 64 ? bytes[2] : bytes[2] - 128;
++          host.action("knob_turn", { index: 0, delta: delta, fine: false, layer: "page" });
++        } else if (bytes.length === 3 && bytes[0] === 0xB0 && bytes[1] === 14) {
++          host.action("wheel", { delta: 1, shift: true });
++        } else if (bytes.length === 3 && bytes[0] === 0xB0 && bytes[1] === 76) {
++          host.action("press", { control: "play", down: bytes[2] >= 64 });
++        } else if (bytes.length === 3 && bytes[0] === 0xB0 && bytes[1] === 17) {
++          host.action("shift", { held: bytes[2] >= 64 });
++        } else if (bytes.length === 3 && bytes[0] === 0xB0 && bytes[1] === 99) {
++          host.notice("MOCK NOTICE");
++          // Test >256-byte rejection
++          const huge = new Uint8Array(260);
++          const ok = host.sendMidi("daw", huge);
++          host.log("huge_ok=" + ok + " role=" + role + " now=" + host.nowMs());
++        } else if (bytes.length === 3 && bytes[0] === 0xB0 && bytes[1] === 100) {
++          throw new Error("intentional-test-error");
++        }
++      });
++      host.onMidi("plugin", function(bytes) {
++        if (bytes.length === 3 && bytes[0] === 0xB0 && bytes[1] === 25) {
++          host.action("knob_set", { index: 1, value: bytes[2], fine: true, layer: "mixer" });
++        }
++      });
++      host.onMidi("*", function(bytes, role) {
++        if (role === "midi" && bytes[0] === 0x90) {
++          host.log("observed_midi_note=" + bytes[1]);
++        }
++      });
++      host.onState(function(st) {
++        host.log("state:" + st.trackIndex + ":" + st.pageName + ":" + st.bpm + ":" + st.knobs[0].label);
++      });
++      host.onDisconnect(function() {
++        if (timerId) host.clearInterval(timerId);
++        host.sendMidi("daw", [0xB0, 0x7B, 0x00]);
++        host.log("disconnected");
++      });
++    )");
++
++    // Invalid api_version plugin (must be ignored)
++    write_text(root / "bad-version" / "controller.json", R"({
++      "api_version": 2, "id": "bad-version", "ports": { "daw": { "match": ["MockDev"] } }
++    })");
++    write_text(root / "bad-version" / "driver.js", "host.log('should-not-run');");
++
++    // Path traversal plugin (must be ignored)
++    write_text(root / "bad-entry" / "controller.json", R"({
++      "api_version": 1, "id": "bad-entry", "entry": "../escape.js", "ports": { "daw": { "match": ["MockDev"] } }
++    })");
++
++    ControllerHost host;
++    std::vector<std::string> logs;
++    int wakes = 0;
++    host.set_log_sink([&](const std::string& id, const std::string& msg) {
++        logs.push_back(id + ":" + msg);
++    });
++    host.set_wake_callback([&]() { ++wakes; });
++    host.set_controllers_dir(root.string());
++
++    check(host.manifests().size() == 1, "discover loads only valid api_version=1 manifest");
++    check(!host.manifests().empty() && host.manifests()[0].id == "mock-ctrl", "manifest id is mock-ctrl");
++
++    // Test fallback_index matching + surface port exclusion
++    std::vector<PortInfo> ports = {
++        {"hw:0,0,0", "Surface", "Control Surface", "SerialMIDI", true, true, true},
++        {"hw:1,0,0", "MockDev", "MockDev Port A", "USB", true, true, false}, // fallback 0 -> midi
++        {"hw:1,0,1", "MockDev", "MockDev Port B", "USB", true, true, false}, // fallback 1 -> daw
++        {"hw:1,0,2", "MockDev", "MockDev Port C", "USB", true, true, false}, // fallback 2 -> plugin
++    };
++    host.update_ports(ports, 1000);
++    check(host.active_count() == 1, "mock-ctrl attaches via fallback_index");
++    check(!host.claims_input("hw:0,0,0"), "surface port never claimed");
++    check(!host.claims_input("hw:1,0,0"), "midi port NOT in consume_ports");
++    check(host.claims_input("hw:1,0,1"), "daw port claimed in consume_ports");
++    check(host.claims_input("hw:1,0,2"), "plugin port claimed in consume_ports");
++
++    auto out = drain_outbound(host);
++    check(out.size() == 1 && out[0].address == "hw:1,0,1" && out[0].packet.size == 6 && out[0].packet.bytes[0] == 0xF0,
++          "onConnect emitted Inquiry SysEx on daw port");
++    check(wakes >= 1, "wake callback invoked on outbound sendMidi");
++
++    // Verify Cable 0 note passes through (on_midi returns false) AND wildcard listener observes it
++    check(!host.on_midi("hw:1,0,0", make_packet({0x90, 60, 100})), "midi port returns false (passes to MidiIo)");
++    // Verify Cable 1 & Cable 2 return true (dropped from MidiIo -> eliminates double trigger!)
++    check(host.on_midi("hw:1,0,1", make_packet({0xB0, 24, 127})), "daw CC 24 claimed");
++    check(host.on_midi("hw:1,0,2", make_packet({0xB0, 25, 64})), "plugin CC 25 claimed");
++    check(host.on_midi("hw:1,0,1", make_packet({0xB0, 14, 1})), "daw wheel CC claimed");
++    check(host.on_midi("hw:1,0,1", make_packet({0xB0, 76, 127})), "daw play CC claimed");
++    check(host.on_midi("hw:1,0,1", make_packet({0xB0, 17, 127})), "daw shift CC claimed");
++    check(host.on_midi("hw:1,0,1", make_packet({0xB0, 99, 1})), "daw notice trigger claimed");
++    check(host.on_midi("hw:1,0,1", make_packet({0xB0, 100, 1})), "daw exception test claimed");
++
++    HostState st;
++    st.track_index = 2;
++    st.track_name = "Bass";
++    st.track_color = 0x46D9B0;
++    st.page_name = "STAGE";
++    st.stage_name = "Filter";
++    st.bpm = 124.5;
++    st.knobs[0] = {0, "CUTOFF", "CUT", "64%", 0.64f, false, true};
++
++    host.tick(1200, &st);
++
++    auto acts = drain_actions(host);
++    check(acts.size() == 5, "5 actions decoded (knob_turn, knob_set, wheel, press, shift)");
++    if (acts.size() == 5) {
++        check(acts[0].kind == Action::Kind::KnobTurn && acts[0].index == 0 && acts[0].delta == -1 && acts[0].layer == "page",
++              "knob_turn relative -1 decoded");
++        check(acts[1].kind == Action::Kind::KnobSet && acts[1].index == 1 && acts[1].value == 64 && acts[1].fine && acts[1].layer == "mixer",
++              "knob_set mixer decoded");
++        check(acts[2].kind == Action::Kind::Wheel && acts[2].delta == 1 && acts[2].shift,
++              "wheel shift+1 decoded");
++        check(acts[3].kind == Action::Kind::Press && acts[3].control == "play" && acts[3].down,
++              "press play down decoded");
++        check(acts[4].kind == Action::Kind::Shift && acts[4].down,
++              "shift held decoded");
++    }
++
++    auto notices = drain_notices(host);
++    check(notices.size() == 1 && notices[0] == "MOCK NOTICE", "host.notice queued");
++
++    // Verify >256-byte rejection & exception isolation & wildcard observation & initial state push
++    auto has_log = [&](const std::string& sub) {
++        return std::any_of(logs.begin(), logs.end(), [&](const std::string& l) { return l.find(sub) != std::string::npos; });
++    };
++    check(has_log("connected:hi-melodee:daw=true:midi=true"), "onConnect saw config & port map");
++    check(has_log("observed_midi_note=60"), "wildcard listener observed non-consumed midi port");
++    check(has_log("huge_ok=false role=daw now=1200"), ">256B sendMidi rejected & nowMs() deterministic");
++    check(has_log("intentional-test-error"), "JS exception caught and logged cleanly");
++    check(has_log("state:2:STAGE:124.5:CUTOFF"), "onState delivered initial state");
++
++    // Unchanged state must NOT re-fire onState
++    const size_t logs_before = logs.size();
++    st.touched_age_ms = 200;
++    host.tick(1400, &st);
++    check(logs.size() == logs_before, "unchanged state did not spam onState");
++
++    // Timers: setInterval(500) created at 1000ms -> fires at 1500ms, 2000ms, then cleared!
++    host.tick(1500, &st);
++    auto t1 = drain_outbound(host);
++    check(t1.size() == 1 && t1[0].address == "hw:1,0,2" && t1[0].packet.bytes[2] == 1, "timer fired #1 at 1500ms");
++
++    host.tick(2000, &st);
++    auto t2 = drain_outbound(host);
++    check(t2.size() == 1 && t2[0].packet.bytes[2] == 2, "timer fired #2 at 2000ms and cleared itself");
++
++    host.tick(2600, &st);
++    auto t3 = drain_outbound(host);
++    check(t3.empty(), "clearInterval stopped future timer firings");
++
++    // Disconnect on port removal
++    host.update_ports({}, 3000);
++    check(host.active_count() == 0, "unplug detached mock-ctrl");
++    check(!host.claims_input("hw:1,0,1"), "unplug released consumed ports");
++    auto disc = drain_outbound(host);
++    check(disc.size() == 1 && disc[0].packet.bytes[1] == 0x7B, "onDisconnect sent cleanup MIDI");
++    check(has_log("disconnected"), "onDisconnect logged cleanly");
++}
++
++// ---------------------------------------------------------------------------
++// Suite 2: Real Akai MPK Mini IV driver.js End-to-End Test in QuickJS
++// ---------------------------------------------------------------------------
++void test_real_mpk4_driver(const std::string& controllers_dir) {
++    ControllerHost host;
++    std::vector<std::string> errors;
++    host.set_log_sink([&](const std::string& id, const std::string& msg) {
++        if (msg.find("exception") != std::string::npos || msg.find("invalid") != std::string::npos) {
++            errors.push_back(id + ":" + msg);
++        }
++    });
++    host.set_controllers_dir(controllers_dir);
++
++    bool found_mpk4 = false;
++    for (const auto& m : host.manifests()) {
++        if (m.id == "akai-mpk-mini-4") found_mpk4 = true;
++    }
++    check(found_mpk4, "E2E: discovered real akai-mpk-mini-4 manifest");
++    if (!found_mpk4) return;
++
++    // Realistic ALSA port topology (HardwareMidi format: "MPK mini IV / MPK mini IV <Role> Port")
++    std::vector<PortInfo> mpk4_ports = {
++        {"hw:0,0,0", "AC50", "Control Surface", "SerialMIDI", true, true, true},
++        {"hw:2,0,0", "MPK mini IV", "MPK mini IV / MPK mini IV MIDI Port", "USB-Audio", true, true, false},
++        {"hw:2,0,1", "MPK mini IV", "MPK mini IV / MPK mini IV DAW Port", "USB-Audio", true, true, false},
++        {"hw:2,0,2", "MPK mini IV", "MPK mini IV / MPK mini IV Plugin Port", "USB-Audio", true, true, false},
++        {"hw:2,0,3", "MPK mini IV", "MPK mini IV / MPK mini IV Software Control Port", "USB-Audio", true, true, false},
++        {"hw:2,0,4", "MPK mini IV", "MPK mini IV / MPK mini IV Din Port", "USB-Audio", false, true, false},
++    };
++
++    host.update_ports(mpk4_ports, 1000);
++    check(host.active_count() == 1, "E2E: akai-mpk-mini-4 attached to MPK Mini IV ports");
++    check(!host.claims_input("hw:2,0,0"), "E2E: Cable 0 MIDI Port passes directly to MidiIo");
++    check(host.claims_input("hw:2,0,1"), "E2E: Cable 1 DAW Port claimed");
++    check(host.claims_input("hw:2,0,2"), "E2E: Cable 2 Plugin Port claimed (eliminates double-triggers!)");
++    check(host.claims_input("hw:2,0,3"), "E2E: Cable 3 Software Control Port claimed");
++
++    auto all_out = drain_outbound(host);
++    auto check_packet_sizes = [&](const std::vector<OutboundMidi>& pkts, const char* phase) {
++        for (const auto& m : pkts) {
++            check(m.packet.size > 0 && m.packet.size <= 256,
++                  std::string("E2E [") + phase + "]: outbound packet size <= 256 (" + std::to_string(m.packet.size) + ")");
++        }
++    };
++    check_packet_sizes(all_out, "connect");
++
++    // Verify connect sequence: Inquiry on sw_control, 0x62 DAW slot select, 0x1C OLED claim on daw
++    bool sent_inquiry = false;
++    bool sent_slot_daw = false;
++    bool sent_oled_claim_daw = false;
++    for (const auto& m : all_out) {
++        if (m.address == "hw:2,0,3" && m.packet.size == 6 &&
++            m.packet.bytes[0] == 0xF0 && m.packet.bytes[1] == 0x7E && m.packet.bytes[3] == 0x06 && m.packet.bytes[4] == 0x01) {
++            sent_inquiry = true;
++        }
++        if (m.packet.size == 9 && m.packet.bytes[0] == 0xF0 && m.packet.bytes[1] == 0x47 &&
++            m.packet.bytes[3] == 0x5D && m.packet.bytes[4] == 0x62 && m.packet.bytes[7] == 0x01) {
++            sent_slot_daw = true;
++        }
++        if (m.address == "hw:2,0,1" && m.packet.size == 25 && m.packet.bytes[4] == 0x1C && m.packet.bytes[7] == 0x02) {
++            sent_oled_claim_daw = true;
++        }
++    }
++    check(sent_inquiry, "E2E: sent Universal Device Inquiry on Software Control Port");
++    check(sent_slot_daw, "E2E: sent 0x62 Slot 1 (DAW) auto-select");
++    check(sent_oled_claim_daw, "E2E: sent 0x1C OLED claim (ownerType=0x02) on DAW Port");
++
++    // Feed real FW v1.43 35-byte Inquiry reply on sw_control + 0x19 ping on daw
++    MidiPacket inquiry_reply = make_packet({
++        0xF0, 0x7E, 0x7F, 0x06, 0x02, 0x47, 0x5D, 0x00, 0x19, 0x00, 0x01, 0x04, 0x03,
++        0x00, 0x00, 0x00, 0x00, 0x00,
++        0x45, 0x38, 0x32, 0x35, 0x31, 0x32, 0x32, 0x36, 0x37, 0x39, 0x34, 0x39, 0x36, 0x32, 0x35, 0x00, 0xF7
++    });
++    check(host.on_midi("hw:2,0,3", inquiry_reply), "E2E: Inquiry reply on sw_control consumed");
++    check(host.on_midi("hw:2,0,1", make_packet({0xF0, 0x47, 0x00, 0x5D, 0x19, 0x00, 0x00, 0xF7})),
++          "E2E: 0x19 heartbeat ping consumed");
++
++    // Push realistic Melodee state (Home View + Pad LEDs + Tempo Sync)
++    HostState st;
++    st.track_index = 0;
++    st.track_name = "Kit";
++    st.track_color = 0xFF7A5C;
++    st.page_name = "STAGE";
++    st.stage_name = "Filter";
++    st.bpm = 128.0;
++    st.playing = true;
++    st.recording = false;
++    st.shift = false;
++    st.pad_bank = 0;
++    st.knob_mode = "cards";
++    st.knobs[0] = {0, "CUTOFF", "CUT", "72%", 0.72f, false, true};
++    st.knobs[1] = {1, "RESONANCE", "RES", "42%", 0.42f, false, true};
++    st.knobs[2] = {2, "DRIVE", "DRV", "15%", 0.15f, false, true};
++    st.knobs[3] = {3, "ATTACK", "ATK", "12ms", 0.12f, false, true};
++    st.knobs[4] = {4, "DECAY", "DEC", "55%", 0.55f, false, true};
++    st.knobs[5] = {5, "RELEASE", "REL", "30%", 0.30f, false, true};
++    st.knobs[6] = {6, "FADER", "FDR", "0dB", 0.50f, true, true};
++    st.knobs[7] = {7, "TRACK VOL", "VOL", "80%", 0.80f, false, true};
++    for (int i = 0; i < 16; ++i) {
++        st.pads[size_t(i)] = {i, i == 0, i < 8, i == 3, i < 8 ? 0xFF7A5Cu : 0u};
++    }
++
++    host.tick(1100, &st);
++    auto state_out = drain_outbound(host);
++    check_packet_sizes(state_out, "state");
++    check(has_sysex_cmd(state_out, "hw:2,0,1", 0x19), "E2E: replied to 0x19 heartbeat ping");
++    check(has_sysex_cmd(state_out, "hw:2,0,1", 0x14), "E2E: sent 0x14 OLED line format on DAW port");
++    check(has_sysex_cmd(state_out, "hw:2,0,1", 0x10), "E2E: sent 0x10 OLED line text on DAW port");
++    check(has_sysex_cmd(state_out, "", 0x6C), "E2E: sent 0x6C tempo sync");
++
++    bool sent_pad_led = false;
++    for (const auto& m : state_out) {
++        if (m.address == "hw:2,0,0" && m.packet.size == 3 && m.packet.bytes[0] == 0x96 &&
++            m.packet.bytes[1] >= 36 && m.packet.bytes[1] <= 51) {
++            sent_pad_led = true;
++            break;
++        }
++    }
++    check(sent_pad_led, "E2E: sent Ch 7 (0x96) pad RGB LEDs on MIDI port");
++
++    // Feed DAW controls: relative K2 (+3), Push-Encoder turn (-1 on CC 14), Click (CC 13), Bank A/B (CC 12), Record (CC 77)
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 25, 3}));   // K2 relative +3
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 14, 127})); // Wheel -1
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 13, 127})); // Push down
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 13, 0}));   // Push up
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 12, 127})); // Bank A/B -> toggles Page <-> Mixer + notice
++    host.on_midi("hw:2,0,1", make_packet({0xB0, 77, 127})); // Record down
++    host.tick(1200, &st);
++
++    auto mpk_acts = drain_actions(host);
++    bool got_knob_turn = false, got_wheel = false, got_push = false, got_rec = false;
++    for (const auto& a : mpk_acts) {
++        if (a.kind == Action::Kind::KnobTurn && a.index == 1 && a.delta == 3) got_knob_turn = true;
++        if (a.kind == Action::Kind::Wheel && a.delta == -1) got_wheel = true;
++        if (a.kind == Action::Kind::Press && a.control == "wheel_push" && a.down) got_push = true;
++        if (a.kind == Action::Kind::Press && a.control == "record" && a.down) got_rec = true;
++    }
++    check(got_knob_turn, "E2E: DAW relative CC 25 -> knob_turn(index=1, delta=+3)");
++    check(got_wheel, "E2E: DAW CC 14 (127) -> wheel(delta=-1)");
++    check(got_push, "E2E: DAW CC 13 -> press(wheel_push)");
++    check(got_rec, "E2E: DAW CC 77 -> press(record)");
++
++    auto mpk_notices = drain_notices(host);
++    check(!mpk_notices.empty(), "E2E: BANK A/B toggled layer and flashed notice");
++
++    // Verify 0x71 tiled Active Encoder Turn HUD packets (all <= 256 bytes!)
++    st.touched_knob = 1;
++    st.touched_age_ms = 20;
++    st.knobs[1].value = "48%";
++    st.knobs[1].fill = 0.48f;
++    host.tick(1300, &st);
++    auto hud_out = drain_outbound(host);
++    check_packet_sizes(hud_out, "hud");
++    check(has_sysex_cmd(hud_out, "hw:2,0,1", 0x71), "E2E: emitted tiled 0x71 RGB565 OLED HUD packets (<=256B)");
++
++    // Switch dynamically to Slot 2 (PLUGIN) via 0x2D 00 01 01 -> OLED switches to plugin + 0x12 knob seeds!
++    host.on_midi("hw:2,0,2", make_packet({0xF0, 0x47, 0x00, 0x5D, 0x2D, 0x00, 0x01, 0x01, 0xF7}));
++    host.tick(1500, &st);
++    auto plugin_out = drain_outbound(host);
++    check_packet_sizes(plugin_out, "plugin_slot");
++    check(has_sysex_cmd(plugin_out, "hw:2,0,2", 0x1C), "E2E: 2D 00 01 01 switched OLED claim to Plugin Port");
++    check(has_sysex_cmd(plugin_out, "hw:2,0,2", 0x12), "E2E: emitted 0x12 knob accumulator seeds in Plugin slot");
++
++    // Advance clock past echo suppression (>150ms) and send absolute CC 24 on Plugin port -> knob_set!
++    host.on_midi("hw:2,0,2", make_packet({0xB0, 24, 90}));
++    host.tick(1800, &st);
++    auto abs_acts = drain_actions(host);
++    bool got_knob_set = std::any_of(abs_acts.begin(), abs_acts.end(), [](const Action& a) {
++        return a.kind == Action::Kind::KnobSet && a.index == 0 && a.value == 90;
++    });
++    check(got_knob_set, "E2E: Plugin absolute CC 24 -> knob_set(index=0, value=90)");
++
++    // Proactive heartbeat timer at +1500 ms
++    host.tick(3400, &st);
++    auto hb_out = drain_outbound(host);
++    check_packet_sizes(hb_out, "heartbeat");
++    check(has_sysex_cmd(hb_out, "hw:2,0,2", 0x19), "E2E: proactive 0x19 heartbeat fired via setInterval");
++
++    // Clean disconnect -> 0x1C release
++    host.update_ports({}, 3500);
++    auto bye_out = drain_outbound(host);
++    check_packet_sizes(bye_out, "disconnect");
++    bool released = false;
++    for (const auto& m : bye_out) {
++        if (m.packet.size >= 9 && m.packet.bytes[4] == 0x1C && m.packet.bytes[7] == 0x00) released = true;
++    }
++    check(released, "E2E: disconnect emitted 0x1C OLED release (ownerType=0x00)");
++    check(errors.empty(), "E2E: zero JS exceptions or invalid payloads during real driver.js execution");
++    for (const auto& e : errors) std::cerr << "  JS error: " << e << "\n";
++}
++
++} // namespace
++
++int main(int argc, char** argv) {
++    const auto tmp = std::filesystem::temp_directory_path() / "melodee_controller_tests";
++    std::error_code ec;
++    std::filesystem::remove_all(tmp, ec);
++    std::filesystem::create_directories(tmp, ec);
++
++    test_core_host(tmp);
++    {
++        melodee::Settings s;
++        check(!s.usb_host_boot, "usb_host_boot defaults to false");
++        check(s.text().find("usb_host_boot") == std::string::npos, "usb_host_boot omitted when false");
++        s.read("usb_host_boot=1\n");
++        check(s.usb_host_boot, "usb_host_boot=1 parsed");
++        check(s.text().find("usb_host_boot=1\n") != std::string::npos, "usb_host_boot=1 persisted");
++        s.read("usb_host_boot=0\n");
++        check(!s.usb_host_boot, "usb_host_boot=0 disables flag");
++    }
++    if (argc >= 2 && argv[1] && *argv[1]) {
++        test_real_mpk4_driver(argv[1]);
++    }
++
++    std::filesystem::remove_all(tmp, ec);
++
++    std::printf("controllers: %d of %d checks passed\n", g_checks - g_failures, g_checks);
++    return g_failures == 0 ? 0 : 1;
++}
+diff --git a/tests/test_controllers.py b/tests/test_controllers.py
+new file mode 100644
+index 0000000..5af3329
+--- /dev/null
++++ b/tests/test_controllers.py
+@@ -0,0 +1,78 @@
++# SPDX-License-Identifier: AGPL-3.0-only
++# Copyright (C) 2026 Kerem Kilic (Ellic Studio)
++"""QuickJS external controller plugin host (src/melodee/controllers/controller_host.*):
++built for the host against QuickJS 2025-04-26 and run through both core unit tests and
++(when available) an end-to-end test loading the real Akai MPK Mini IV controller plugin."""
++import os
++from pathlib import Path
++import subprocess
++import tempfile
++import unittest
++
++ROOT = Path(__file__).resolve().parents[1]
++QUICKJS = ROOT / "build/deps/quickjs"
++QUICKJS_C = ["quickjs.c", "dtoa.c", "libregexp.c", "libunicode.c", "cutils.c"]
++
++
++def find_mpk4_controllers():
++    candidates = []
++    for var in ("MELODEE_MPK4_CONTROLLERS_DIR", "MELODEE_MPK4_CONTROLLERS"):
++        env_dir = os.environ.get(var)
++        if env_dir:
++            candidates.append(Path(env_dir))
++    candidates.extend([
++        ROOT.parent / "controllers",
++        Path("/Users/dash/Projects/melodee-mpk-mini-4/controllers"),
++    ])
++    for cand in candidates:
++        if (cand / "akai-mpk-mini-4/controller.json").is_file() and (cand / "akai-mpk-mini-4/driver.js").is_file():
++            return cand
++    return None
++
++
++class ControllerHostTests(unittest.TestCase):
++    def test_controller_host_and_real_driver(self):
++        self.assertTrue((QUICKJS / "quickjs.c").is_file(),
++                        f"QuickJS not found in {QUICKJS}; run src/melodee/dependencies.py prepare_quickjs")
++        cc = os.environ.get("CC", "cc")
++        cxx = os.environ.get("CXX", "c++")
++        with tempfile.TemporaryDirectory() as temp:
++            tmp = Path(temp)
++            qjs_objs = []
++            qjs_flags = [
++                "-O2", "-funsigned-char", "-fwrapv", "-D_GNU_SOURCE",
++                '-DCONFIG_VERSION="2025-04-26"', "-DNDEBUG", "-w",
++            ]
++            for src in QUICKJS_C:
++                obj = tmp / (src + ".o")
++                subprocess.run([cc, *qjs_flags, "-c", str(QUICKJS / src), "-o", str(obj)], check=True)
++                qjs_objs.append(str(obj))
++
++            binary = tmp / "controllers_test"
++            subprocess.run([
++                cxx, "-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror",
++                "-I" + str(ROOT / "src"),
++                "-I" + str(ROOT / "core/src"),
++                "-I" + str(ROOT / "base/src"),
++                "-idirafter", str(QUICKJS),
++                str(ROOT / "tests/controllers.cpp"),
++                str(ROOT / "src/melodee/controllers/controller_host.cpp"),
++                *qjs_objs,
++                "-lm", "-pthread",
++                "-o", str(binary),
++            ], check=True)
++
++            cmd = [str(binary)]
++            mpk4_dir = find_mpk4_controllers()
++            if mpk4_dir is not None:
++                cmd.append(str(mpk4_dir))
++
++            result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
++            if result.stdout:
++                print(result.stdout.strip(), flush=True)
++            self.assertEqual(result.returncode, 0, result.stdout[-4000:] + result.stderr[-4000:])
++            self.assertRegex(result.stdout, r"controllers: (\d+) of \1 checks passed")
++
++
++if __name__ == "__main__":
++    unittest.main()
+-- 
+2.54.0 (Apple Git-157)
+

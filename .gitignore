@@ -1,0 +1,9 @@
+__pycache__/
+*.py[cod]
+*.syx
+.DS_Store
+build/
+dist/
+probe_report*.json
+.pytest_cache/
+.venv/
