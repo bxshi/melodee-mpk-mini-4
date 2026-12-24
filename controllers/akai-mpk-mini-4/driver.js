@@ -1003,12 +1003,13 @@
     const down = val >= 64;
 
     // 8 Endless Encoders (CC 24..31): relative 2's-complement (when in DAW slot)
+    // Note: MPK4 firmware already divides delta by 4 when SHIFT is held, so pass fine:false to avoid double-scaling
     if (cc >= cfg.knobBaseCc && cc < cfg.knobBaseCc + 8) {
       const index = cc - cfg.knobBaseCc;
       const delta = decodeRel2s(val);
       if (delta !== 0) {
         lastKnobDawMs[index] = now;
-        host.action("knob_turn", { index: index, delta: delta, fine: shiftHeld, layer: knobLayer });
+        host.action("knob_turn", { index: index, delta: delta, fine: false, layer: knobLayer });
         hudKnobIndex = index;
         hudUntilMs = now + cfg.oledHudMs;
         renderOled(false);
@@ -1041,10 +1042,13 @@
       return;
     }
 
-    // BANK A/B (CC 12): toggles encoder layer "page" <-> "mixer" (Shift -> bank_next)
+    // BANK A/B (CC 12): toggles encoder layer "page" <-> "mixer" (Shift -> bank_next + resync LED on release)
     if (cc === cfg.bankAbCc) {
-      if (shiftHeld) {
+      if (shiftHeld || (!down && pressedControlByCc[cc] === "bank_next")) {
         triggerPress(cc, down, "bank_next");
+        if (!down && availablePorts.plugin) {
+          sendPacket("plugin", makeBankSelectSysEx(knobLayer === "mixer"));
+        }
       } else if (down) {
         knobLayer = (knobLayer === "page") ? "mixer" : "page";
         host.notice(knobLayer === "mixer" ? "KNOBS: MIXER" : "KNOBS: PAGE");
@@ -1103,9 +1107,11 @@
       return;
     }
 
-    // LOOP (CC 74, pulse-only 127)
+    // LOOP (CC 74, pulse-only 127): Loop (Shift + LOOP is MPK4's hardware GLOBAL menu -> ignore when shifted)
     if (cc === cfg.loopCc) {
-      pulsePress("loop", down);
+      if (!shiftHeld) {
+        pulsePress("loop", down);
+      }
       return;
     }
 
@@ -1135,7 +1141,7 @@
       if ((now - lastKnobSeedMs[index]) < ECHO_SUPPRESS_MS) return;
 
       lastSeededVals[index] = val & 0x7f;
-      host.action("knob_set", { index: index, value: val & 0x7f, fine: shiftHeld, layer: knobLayer });
+      host.action("knob_set", { index: index, value: val & 0x7f, fine: false, layer: knobLayer });
       hudKnobIndex = index;
       hudUntilMs = now + cfg.oledHudMs;
       renderOled(false);
