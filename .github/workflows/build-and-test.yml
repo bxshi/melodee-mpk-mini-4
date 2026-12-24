@@ -69,7 +69,7 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends \
-            g++ make git ca-certificates pkg-config python3 patch \
+            g++ make git ca-certificates pkg-config python3 patch binutils xz-utils \
             libasound2-dev libsystemd-dev dbus libdrm-dev libfreetype6-dev libfontconfig1-dev \
             fonts-liberation g++-arm-linux-gnueabihf \
             libgl1 libx11-6 libxext6 libxrandr2 libxcursor1 libxrender1 libxinerama1 libxi6 libxfixes3 \
@@ -81,20 +81,18 @@ jobs:
 
       - name: Clone melodee-sample with submodules & apply patch
         run: |
+          rm -rf /tmp/melodee-sample
           git clone --recursive https://github.com/keremimo/melodee-sample.git /tmp/melodee-sample
           git -C /tmp/melodee-sample checkout 3914525b5b3587eb549872248510c6f1ef267ec0
           git -C /tmp/melodee-sample submodule update --init --recursive
-          git -C /tmp/melodee-sample apply "${{ github.workspace }}/patches/0001-controller-plugins-quickjs.patch"
+          git -C /tmp/melodee-sample apply "$GITHUB_WORKSPACE/patches/0001-controller-plugins-quickjs.patch"
 
       - name: Fetch Melodee build dependencies for ARM64 binary
         run: |
           python3 -c '
-          import importlib.util, pathlib
+          import importlib.util, pathlib, subprocess
           root = pathlib.Path("/tmp/melodee-sample")
-          base_spec = importlib.util.spec_from_file_location("base_deps", root / "base/tools/dependencies.py")
-          base_mod = importlib.util.module_from_spec(base_spec)
           # Prepare JUCE + Melodee binary dependencies (skipping external ONNX notes weights)
-          import subprocess
           juce = root / "build/deps/JUCE"
           if not juce.exists():
               juce.parent.mkdir(parents=True, exist_ok=True)
@@ -122,9 +120,8 @@ jobs:
           '
 
       - name: Build ARM64 Melodee binary & run self-test + controller tests
-        env:
-          MELODEE_MPK4_CONTROLLERS_DIR: ${{ github.workspace }}/controllers
         run: |
+          export MELODEE_MPK4_CONTROLLERS_DIR="$GITHUB_WORKSPACE/controllers"
           cd /tmp/melodee-sample
           make -j"$(nproc)"
           build/melodee --self-test build/test.wav
@@ -132,6 +129,7 @@ jobs:
 
       - name: Stage release bundle
         run: |
+          cd "$GITHUB_WORKSPACE"
           mkdir -p dist/melodee-mpk-mini-4/bin dist/melodee-mpk-mini-4/Melodee/Controllers
           cp /tmp/melodee-sample/build/melodee dist/melodee-mpk-mini-4/bin/sample-base
           cp -R controllers/akai-mpk-mini-4 dist/melodee-mpk-mini-4/Melodee/Controllers/
