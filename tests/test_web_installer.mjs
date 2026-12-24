@@ -15,6 +15,7 @@ import {
   bytesToHex,
   formatBytes,
   diagnoseWrongFolder,
+  validateArm64Elf,
 } from '../web/lib.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -200,4 +201,58 @@ test('formatBytes and diagnoseWrongFolder return expected messages', () => {
   assert.match(diagnoseWrongFolder('Melodee', ['settings', 'Controllers']), /top-level SD card root/);
   assert.match(diagnoseWrongFolder('autorun', ['melodee']), /up one level/);
   assert.match(diagnoseWrongFolder('melodee', ['sample-base', 'SHA256SUMS']), /up two levels/);
+});
+
+function makeElfHeader({ eiClass = 2, eiData = 1, eMachine = 0x00b7, length = 64 } = {}) {
+  const buf = new Uint8Array(length);
+  if (length >= 4) {
+    buf[0] = 0x7f;
+    buf[1] = 0x45; // E
+    buf[2] = 0x4c; // L
+    buf[3] = 0x46; // F
+  }
+  if (length > 4) buf[4] = eiClass;
+  if (length > 5) buf[5] = eiData;
+  if (length > 19) {
+    buf[18] = eMachine & 0xff;
+    buf[19] = (eMachine >> 8) & 0xff;
+  }
+  return buf;
+}
+
+test('validateArm64Elf accepts valid 64-bit little-endian AArch64 ELF', () => {
+  const valid = makeElfHeader({ eiClass: 2, eiData: 1, eMachine: 0x00b7, length: 128 });
+  assert.deepEqual(validateArm64Elf(valid), { ok: true });
+  assert.deepEqual(validateArm64Elf(valid.buffer), { ok: true });
+});
+
+test('validateArm64Elf rejects gzipped file with clear hint', () => {
+  const gz = new Uint8Array(128);
+  gz[0] = 0x1f;
+  gz[1] = 0x8b;
+  const res = validateArm64Elf(gz);
+  assert.equal(res.ok, false);
+  assert.match(res.reason, /gzip/i);
+});
+
+test('validateArm64Elf rejects x86_64, 32-bit ARM, big-endian, non-ELF, and truncated buffers', () => {
+  const x86 = validateArm64Elf(makeElfHeader({ eMachine: 0x003e }));
+  assert.equal(x86.ok, false);
+  assert.match(x86.reason, /x86_64/);
+
+  const arm32 = validateArm64Elf(makeElfHeader({ eiClass: 1, eMachine: 0x0028 }));
+  assert.equal(arm32.ok, false);
+  assert.match(arm32.reason, /32-bit/);
+
+  const bigEndian = validateArm64Elf(makeElfHeader({ eiData: 2 }));
+  assert.equal(bigEndian.ok, false);
+  assert.match(bigEndian.reason, /little-endian/i);
+
+  const notElf = validateArm64Elf(new Uint8Array(128));
+  assert.equal(notElf.ok, false);
+  assert.match(notElf.reason, /ELF/i);
+
+  const truncated = validateArm64Elf(makeElfHeader({ length: 32 }));
+  assert.equal(truncated.ok, false);
+  assert.match(truncated.reason, /too small/i);
 });

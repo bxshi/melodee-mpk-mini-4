@@ -43,7 +43,7 @@
   const STRIP_TILE_Y0 = 6; // y = 48 + 6*4 = 72..79
 
   const ECHO_SUPPRESS_MS = 150;
-  const DOUBLE_TAP_STOP_MS = 400;
+  const DOUBLE_TAP_STOP_MS = 300;
   const HUD_BLIT_MIN_MS = 50; // ~20 Hz max blit rate
   const DEFER_BLIT_MS = 60;   // Wait >=60ms after 0x1C claim or Line 2 rewrite before 0x71 blits
   const PROBE_SCREEN_MS = 500;
@@ -190,7 +190,8 @@
 
   // Button press state tracking (for momentary 127/0 controls)
   const pressedControlByCc = Object.create(null);
-  let lastStopPressMs = -10000;
+  let lastStopSentMs = -10000;
+  let assumedStoppedUntilMs = -10000;
 
   // OLED diff cache & deferred 0x71 host layer state
   let oledMode = "none"; // "none" | "home" | "hud"
@@ -277,6 +278,8 @@
       }
     }
     if (dim) {
+      // Avoid colliding dim white (3 + 1 = 4) with muted red (4)
+      if (bestVel === 3) return 1;
       return clamp(bestVel + 1, 1, 127);
     }
     return bestVel;
@@ -723,10 +726,27 @@
     }
   }
 
+  function resolveHudKnob(st, knobIdx) {
+    if (knobLayer === "mixer" && st && Array.isArray(st.mixerLevels) &&
+        knobIdx >= 0 && knobIdx < st.mixerLevels.length &&
+        typeof st.mixerLevels[knobIdx] === "number" && isFinite(st.mixerLevels[knobIdx])) {
+      const bankBase = Math.floor(((typeof st.trackIndex === "number" ? st.trackIndex : 0) / 8)) * 8;
+      const val7 = clamp(Math.round(st.mixerLevels[knobIdx]), 0, 127);
+      return {
+        index: knobIdx,
+        label: "T" + (bankBase + knobIdx + 1) + " VOL",
+        value: Math.round((val7 / 127) * 100) + "%",
+        fill: val7 / 127,
+        bipolar: false
+      };
+    }
+    const knobs = (st && Array.isArray(st.knobs)) ? st.knobs : [];
+    return knobs[knobIdx] || { index: knobIdx, label: "KNOB " + (knobIdx + 1), value: "", fill: 0, bipolar: false };
+  }
+
   function flushKnobHudPixels(st, knobIdx, forceAll) {
     const theme = buildTheme(st);
-    const knobs = (st && Array.isArray(st.knobs)) ? st.knobs : [];
-    const k = knobs[knobIdx] || { index: knobIdx, label: "KNOB " + (knobIdx + 1), value: "", fill: 0, bipolar: false };
+    const k = resolveHudKnob(st, knobIdx);
 
     const bg565 = toRgb565(theme.bodyBg);
     const fg565 = toRgb565(theme.valueFg);
@@ -785,8 +805,7 @@
   // Ghost-free 3-line Knob Turn HUD (matching MpkMiniMk4Display::showKnobHud)
   function renderKnobHud(st, knobIdx, force, justClaimed) {
     const theme = buildTheme(st);
-    const knobs = (st && Array.isArray(st.knobs)) ? st.knobs : [];
-    const k = knobs[knobIdx] || { index: knobIdx, label: "KNOB " + (knobIdx + 1), value: "", fill: 0, bipolar: false };
+    const k = resolveHudKnob(st, knobIdx);
 
     const trackNum = (st && typeof st.trackIndex === "number") ? (st.trackIndex + 1) : 1;
     const suffix = (knobLayer === "mixer") ? " MIX" : (shiftHeld ? " FINE" : "");
@@ -855,12 +874,35 @@
   // Knob Pre-Seeding (0x12), Pad RGB LEDs (0x96), Tempo Sync (0x6C)
   // ---------------------------------------------------------------------------
   function seedHardwareKnobs(st, force) {
-    if (!cfg.seedKnobsOnPageChange || !connected || !st || !Array.isArray(st.knobs)) return;
+    if (!cfg.seedKnobsOnPageChange || !connected || !st) return;
     const now = host.nowMs();
-    const ctxKey = String(st.trackIndex) + "|" + String(st.pageName || "") + "|" + knobLayer;
+    const isMixer = knobLayer === "mixer";
+    const bankBase = Math.floor(((typeof st.trackIndex === "number" ? st.trackIndex : 0) / 8)) * 8;
+    const ctxKey = isMixer
+      ? ("mixer|" + bankBase)
+      : (String(st.trackIndex) + "|" + String(st.pageName || "") + "|page");
     const contextChanged = force || (ctxKey !== lastSeedContextKey);
     if (!contextChanged) return;
 
+    if (isMixer) {
+      // Only seed mixer layer from state.mixerLevels (never from unrelated page cards!)
+      if (!Array.isArray(st.mixerLevels)) return;
+      lastSeedContextKey = ctxKey;
+      for (let k = 0; k < 8 && k < st.mixerLevels.length; k++) {
+        if ((now - lastKnobDawMs[k]) < ECHO_SUPPRESS_MS) continue;
+        const raw = st.mixerLevels[k];
+        if (typeof raw !== "number" || !isFinite(raw)) continue;
+        const val7 = clamp(Math.round(raw), 0, 127);
+        if (force || val7 !== lastSeededVals[k]) {
+          sendOled(makeKnobValueSysEx(k, val7));
+          lastSeededVals[k] = val7;
+          lastKnobSeedMs[k] = now;
+        }
+      }
+      return;
+    }
+
+    if (!Array.isArray(st.knobs)) return;
     lastSeedContextKey = ctxKey;
     for (let k = 0; k < 8; k++) {
       if ((now - lastKnobDawMs[k]) < ECHO_SUPPRESS_MS) continue;
@@ -920,11 +962,32 @@
     if (len >= 15 && bytes[1] === 0x7e && bytes[3] === 0x06 && bytes[4] === 0x02) {
       if (bytes[5] === AKAI_MFG && bytes[6] === MPK4_MODEL) {
         const replyDev = bytes[2] & 0x7f;
-        devId = (replyDev === 0x7f) ? (bytes[13] & 0x7f) : replyDev;
+        const parsedDevId = (replyDev === 0x7f) ? (bytes[13] & 0x7f) : replyDev;
+        const devIdChanged = parsedDevId !== devId;
+        devId = parsedDevId;
         const fwMaj = bytes[9] * 10 + bytes[10];
         const fwMin = bytes[11] * 10 + bytes[12];
         const minStr = fwMin < 10 ? ("0" + fwMin) : String(fwMin);
         host.log("mpk4: identified MPK mini IV devId=0x" + devId.toString(16) + " fw=v" + fwMaj + "." + minStr);
+        if (devIdChanged) {
+          // Re-send slot select & OLED claim using the newly learned devId
+          if (cfg.autoSelectSlot === 1 || cfg.autoSelectSlot === 2) {
+            sendOled(makeSelectSlotSysEx(cfg.autoSelectSlot));
+          }
+          if (cfg.oledEnabled) {
+            ownershipLocked = false;
+            nativeUiOpen = false;
+            invalidateOled();
+            claimOled();
+            if (lastState) renderOled(true);
+          }
+          lastSentBpm = -1;
+          lastSeedContextKey = "";
+          if (lastState) {
+            seedHardwareKnobs(lastState, true);
+            updateTempoSync(lastState);
+          }
+        }
       }
       return;
     }
@@ -1073,21 +1136,27 @@
       return;
     }
 
-    // PLAY/STOP (CC 76, pulse-only 127): play/stop toggle; double-tap Stop = panic; Shift = play_continue
+    // PLAY/STOP (CC 76, pulse-only 127): play/stop toggle; double-tap Stop (<=300ms) = panic; Shift = play_continue
     if (cc === cfg.playCc) {
       if (down) {
         if (shiftHeld) {
+          lastStopSentMs = -10000;
+          assumedStoppedUntilMs = -10000;
           pulsePress("play_continue", true);
         } else {
-          const isPlaying = !!(lastState && lastState.playing);
+          const isPlaying = !!(lastState && lastState.playing) && (now >= assumedStoppedUntilMs);
           if (isPlaying) {
-            lastStopPressMs = now;
+            lastStopSentMs = now;
+            assumedStoppedUntilMs = now + 500;
             pulsePress("stop", true);
-          } else if ((now - lastStopPressMs) <= DOUBLE_TAP_STOP_MS) {
-            lastStopPressMs = -10000;
+          } else if ((now - lastStopSentMs) <= DOUBLE_TAP_STOP_MS) {
+            lastStopSentMs = -10000;
+            assumedStoppedUntilMs = -10000;
             host.notice("PANIC");
             pulsePress("panic", true);
           } else {
+            lastStopSentMs = -10000;
+            assumedStoppedUntilMs = -10000;
             pulsePress("play", true);
           }
         }
@@ -1242,12 +1311,19 @@
       host.clearInterval(tickTimerId);
       tickTimerId = null;
     }
+    if (cfg.padLedsEnabled && availablePorts.midi) {
+      for (let i = 0; i < 16; i++) {
+        sendPacket("midi", [0x96, 36 + i, 0]);
+      }
+    }
     releaseOled();
     connected = false;
     availablePorts = {};
     nativeUiOpen = false;
     probing = false;
     shiftHeld = false;
+    lastStopSentMs = -10000;
+    assumedStoppedUntilMs = -10000;
     lastSentBpm = -1;
     lastSeedContextKey = "";
     lastPadVel.fill(-1);
@@ -1255,10 +1331,10 @@
     host.log("mpk4: disconnected");
   });
 
-  host.onMidi("*", function (bytes, role) {
+  function onMidiPacket(bytes, role) {
     if (!connected || !bytes || bytes.length === 0) return;
 
-    // SysEx on any port (Identity Reply, 0x2D slot switch, 0x19 heartbeat / menu preemption)
+    // SysEx on any listened control port (Identity Reply, 0x2D slot switch, 0x19 heartbeat / menu preemption)
     if (bytes[0] === 0xf0) {
       handleSysEx(bytes);
       return;
@@ -1274,7 +1350,12 @@
         handlePluginCc(cc, val);
       }
     }
-  });
+  }
+
+  // Listen only on control ports so musical notes/aftertouch on "midi" never enter JS
+  host.onMidi("daw", onMidiPacket);
+  host.onMidi("plugin", onMidiPacket);
+  host.onMidi("sw_control", onMidiPacket);
 
   host.onState(function (state) {
     if (!state || typeof state !== "object") return;

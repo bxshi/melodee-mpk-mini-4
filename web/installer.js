@@ -14,6 +14,7 @@ import {
   parseSettings,
   parseSha256Sums,
   updateSha256Sums,
+  validateArm64Elf,
 } from './lib.js';
 
 const $ = (id) => document.getElementById(id);
@@ -212,8 +213,14 @@ async function writeBytes(dirHandle, filename, data) {
   const writable = await fh.createWritable();
   try {
     await writable.write(data);
-  } finally {
     await writable.close();
+  } catch (err) {
+    try {
+      await writable.abort();
+    } catch {
+      // Ignore secondary abort failures (e.g. disconnected SD card)
+    }
+    throw err;
   }
 }
 
@@ -222,6 +229,26 @@ async function copyFile(srcDir, srcName, dstDir, dstName = srcName) {
   const file = await srcHandle.getFile();
   const buf = await file.arrayBuffer();
   await writeBytes(dstDir, dstName, buf);
+}
+
+/**
+ * Verify that a rollback backup directory (autorun/melodee.orig/) contains both
+ * sample-base and SHA256SUMS and that sample-base matches its recorded SHA-256.
+ */
+async function verifyBackupComplete(origDir) {
+  if (!origDir) return false;
+  const sumsText = await readTextIfExists(origDir, 'SHA256SUMS');
+  if (!sumsText) return false;
+  const entries = parseSha256Sums(sumsText);
+  const sampleEntry = entries.find((e) => e.normalizedPath === 'sample-base');
+  if (!sampleEntry) return false;
+
+  const sampleHandle = await getFileIfExists(origDir, 'sample-base');
+  if (!sampleHandle) return false;
+  const sampleFile = await sampleHandle.getFile();
+  const sampleBytes = new Uint8Array(await sampleFile.arrayBuffer());
+  const actualHash = await sha256Hex(sampleBytes);
+  return actualHash === sampleEntry.hash;
 }
 
 /* ==========================================================================
@@ -376,8 +403,12 @@ async function downloadAndVerifyBinary() {
       `Reading local override "${state.localBinaryFile.name}" (${formatBytes(state.localBinaryFile.size)})…`
     );
     const bytes = new Uint8Array(await state.localBinaryFile.arrayBuffer());
+    const elfCheck = validateArm64Elf(bytes);
+    if (!elfCheck.ok) {
+      throw new Error(`Invalid local sample-base binary: ${elfCheck.reason}`);
+    }
     const hash = await sha256Hex(bytes);
-    logLine(`Local sample-base SHA-256: ${hash}`, 'info');
+    logLine(`Local sample-base validated (ARM64 ELF, SHA-256: ${hash.slice(0, 12)}…).`, 'ok');
     return { bytes, sha256: hash, sourceLabel: state.localBinaryFile.name };
   }
 
@@ -458,8 +489,13 @@ async function downloadAndVerifyBinary() {
     );
   }
 
+  const elfCheck = validateArm64Elf(binaryBytes);
+  if (!elfCheck.ok) {
+    throw new Error(`Downloaded sample-base failed ARM64 ELF validation: ${elfCheck.reason}`);
+  }
+
   logLine(
-    `Download verified (${formatBytes(totalDecompressed)}, SHA-256 ${computedHash.slice(0, 12)}…).`,
+    `Download verified (ARM64 ELF, ${formatBytes(totalDecompressed)}, SHA-256 ${computedHash.slice(0, 12)}…).`,
     'ok'
   );
   return { bytes: binaryBytes, sha256: computedHash, sourceLabel: state.manifest.version || 'release' };
@@ -568,18 +604,32 @@ async function handleInstall() {
     // 2. Binary backup + write + SHA256SUMS update
     if (doBinary && binaryPayload) {
       const existingOrig = await getDirIfExists(autorunDir, 'melodee.orig');
-      if (!existingOrig) {
+      const existingBackupValid = existingOrig ? await verifyBackupComplete(existingOrig) : false;
+
+      if (!existingBackupValid) {
         setProgress('Backing up original Melodee to autorun/melodee.orig/…', null, 100, '');
-        logLine('Creating one-time rollback backup in autorun/melodee.orig/…');
+        logLine(
+          existingOrig
+            ? 'Existing autorun/melodee.orig/ backup is incomplete; recreating rollback backup…'
+            : 'Creating one-time rollback backup in autorun/melodee.orig/…'
+        );
         const origDir = await autorunDir.getDirectoryHandle('melodee.orig', { create: true });
-        for (const fname of ['sample-base', 'SHA256SUMS', 'VERSION']) {
+        for (const fname of ['SHA256SUMS', 'VERSION', 'sample-base']) {
           if (await getFileIfExists(autorunMelodeeDir, fname)) {
             await copyFile(autorunMelodeeDir, fname, origDir, fname);
             logLine(`  Backed up ${fname} → autorun/melodee.orig/${fname}`, 'muted');
           }
         }
+        setProgress('Verifying rollback backup integrity…', null, 100, '');
+        const verifiedBackup = await verifyBackupComplete(origDir);
+        if (!verifiedBackup) {
+          throw new Error(
+            'Rollback backup verification failed: autorun/melodee.orig/sample-base did not match autorun/melodee.orig/SHA256SUMS. Aborted before modifying autorun/melodee/sample-base.'
+          );
+        }
+        logLine('Verified autorun/melodee.orig/ rollback backup (SHA-256 OK).', 'ok');
       } else {
-        logLine('Existing autorun/melodee.orig/ backup preserved untouched.', 'muted');
+        logLine('Existing autorun/melodee.orig/ backup verified (SHA-256 OK) and preserved untouched.', 'muted');
       }
 
       setProgress('Writing autorun/melodee/sample-base…', null, 100, formatBytes(binaryPayload.bytes.byteLength));
@@ -712,6 +762,13 @@ async function performRollback() {
     const autorunDir = await state.sdRoot.getDirectoryHandle('autorun', { create: false });
     const origDir = await autorunDir.getDirectoryHandle('melodee.orig', { create: false });
     const melodeeBinDir = await autorunDir.getDirectoryHandle('melodee', { create: false });
+
+    setProgress('Verifying autorun/melodee.orig/ backup before restore…', null, 100, '');
+    if (!(await verifyBackupComplete(origDir))) {
+      throw new Error(
+        'Cannot restore: autorun/melodee.orig/ is incomplete or its sample-base does not match SHA256SUMS.'
+      );
+    }
 
     for (const fname of ['sample-base', 'SHA256SUMS', 'VERSION']) {
       if (await getFileIfExists(origDir, fname)) {

@@ -325,3 +325,53 @@ export function diagnoseWrongFolder(dirName, childNames) {
   }
   return `Folder "${dirName}" does not contain both Melodee/ and autorun/melodee/. Select the top-level Melodee SD card root folder (for example, MPC_Sample).`;
 }
+
+/**
+ * Validate that a binary buffer is a 64-bit little-endian ARM64 (AArch64) ELF executable.
+ * Rejects gzipped files, x86_64/32-bit binaries, and truncated/non-ELF files before SD writes.
+ *
+ * @param {Uint8Array | ArrayBuffer} input
+ * @returns {{ ok: true } | { ok: false, reason: string }}
+ */
+export function validateArm64Elf(input) {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  if (bytes.byteLength < 64) {
+    return {
+      ok: false,
+      reason: `Binary is too small (${bytes.byteLength} bytes; expected a 64-bit ARM64 ELF executable >= 64 bytes).`,
+    };
+  }
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    return {
+      ok: false,
+      reason: 'File is gzip-compressed (.gz). Decompress it first or select the uncompressed ARM64 sample-base binary.',
+    };
+  }
+  if (bytes[0] !== 0x7f || bytes[1] !== 0x45 || bytes[2] !== 0x4c || bytes[3] !== 0x46) {
+    return {
+      ok: false,
+      reason: 'File is not an ELF executable (missing 0x7F ELF header).',
+    };
+  }
+  if (bytes[4] !== 2) {
+    return {
+      ok: false,
+      reason: `Unsupported ELF class (${bytes[4] === 1 ? '32-bit' : bytes[4]}); expected 64-bit ARM64 (ELFCLASS64).`,
+    };
+  }
+  if (bytes[5] !== 1) {
+    return {
+      ok: false,
+      reason: `Unsupported ELF endianness (${bytes[5]}); expected little-endian (ELFDATA2LSB).`,
+    };
+  }
+  const eMachine = bytes[18] | (bytes[19] << 8);
+  if (eMachine !== 0x00b7) {
+    const archHint = eMachine === 0x003e ? ' (x86_64)' : eMachine === 0x0028 ? ' (32-bit ARM)' : '';
+    return {
+      ok: false,
+      reason: `Wrong CPU architecture e_machine=0x${eMachine.toString(16).padStart(4, '0')}${archHint}; expected ARM64 / AArch64 (0x00b7).`,
+    };
+  }
+  return { ok: true };
+}
