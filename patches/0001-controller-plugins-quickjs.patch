@@ -816,10 +816,10 @@ index 0000000..c236578
 +} // namespace melodee
 diff --git a/src/melodee/controllers/controller_host.cpp b/src/melodee/controllers/controller_host.cpp
 new file mode 100644
-index 0000000..c140a9b
+index 0000000..d8b77d5
 --- /dev/null
 +++ b/src/melodee/controllers/controller_host.cpp
-@@ -0,0 +1,1552 @@
+@@ -0,0 +1,1621 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 +#include "melodee/controllers/controller_host.h"
@@ -1306,6 +1306,7 @@ index 0000000..c140a9b
 +
 +    ControllerHost* host = nullptr;
 +    uint64_t seq = 0;
++    uint64_t min_pkt_seq = 0;
 +    ControllerManifest manifest;
 +    std::unordered_map<std::string, MatchedPort> matched;
 +    std::unordered_map<std::string, std::string> input_to_role;
@@ -1336,11 +1337,36 @@ index 0000000..c140a9b
 +    size_t midi_resume_idx = 0;
 +    HostState last_state;
 +    HostState pending_state;
++    bool starting = false;
++    std::vector<OutboundMidi> staged_out;
++    std::vector<Action> staged_actions;
++    std::vector<Notice> staged_notices;
 +    bool connected = false;
 +    bool faulted = false;
 +    uint64_t call_deadline_ms = 0;
 +    bool held_shift = false;
 +    uint32_t held_press_mask = 0;
++
++    void emit_outbound(const OutboundMidi& msg) {
++        if (starting) staged_out.push_back(msg);
++        else host->enqueue_outbound(msg);
++    }
++
++    void emit_action(const Action& a) {
++        if (starting) staged_actions.push_back(a);
++        else host->enqueue_action(a);
++    }
++
++    void emit_notice(std::string_view text) {
++        if (text.empty()) return;
++        if (starting) {
++            Notice n;
++            copy_cstr(n.text, text);
++            staged_notices.push_back(n);
++        } else {
++            host->enqueue_notice(text);
++        }
++    }
 +
 +    bool listens_to_role(const std::string& role) const {
 +        if (faulted) return false;
@@ -1351,6 +1377,11 @@ index 0000000..c140a9b
 +    }
 +
 +    void release_held_controls() {
++        if (starting) {
++            held_shift = false;
++            held_press_mask = 0;
++            return;
++        }
 +        if (!host) return;
 +        if (held_shift) {
 +            held_shift = false;
@@ -1435,6 +1466,10 @@ index 0000000..c140a9b
 +            connected = false;
 +        }
 +        release_held_controls();
++        staged_out.clear();
++        staged_actions.clear();
++        staged_notices.clear();
++        starting = false;
 +        free_callbacks();
 +        JS_FreeContext(ctx);
 +        ctx = nullptr;
@@ -1537,7 +1572,7 @@ index 0000000..c140a9b
 +            return JS_FALSE;
 +        }
 +        if (self->faulted) return JS_FALSE;
-+        self->host->enqueue_outbound(out);
++        self->emit_outbound(out);
 +        return JS_TRUE;
 +    }
 +
@@ -1607,7 +1642,7 @@ index 0000000..c140a9b
 +        } else if (a.kind == Action::Kind::Shift) {
 +            self->held_shift = a.down;
 +        }
-+        self->host->enqueue_action(a);
++        self->emit_action(a);
 +        return JS_UNDEFINED;
 +    }
 +
@@ -1646,7 +1681,7 @@ index 0000000..c140a9b
 +        if (argc < 1) return JS_UNDEFINED;
 +        std::string text = js_to_string(ctx, argv[0]);
 +        if (self->faulted) return JS_UNDEFINED;
-+        if (!text.empty()) self->host->enqueue_notice(text);
++        self->emit_notice(text);
 +        return JS_UNDEFINED;
 +    }
 +
@@ -1726,6 +1761,7 @@ index 0000000..c140a9b
 +        JS_SetPropertyStr(ctx, global, "console", console_obj);
 +        JS_FreeValue(ctx, global);
 +
++        starting = true;
 +        {
 +            CallBudget budget(this);
 +            JSValue eval_res = JS_Eval(ctx, source.c_str(), source.size(), manifest.entry_path.c_str(), JS_EVAL_TYPE_GLOBAL);
@@ -1765,6 +1801,14 @@ index 0000000..c140a9b
 +            teardown();
 +            return false;
 +        }
++
++        starting = false;
++        for (const auto& msg : staged_out) host->enqueue_outbound(msg);
++        for (const auto& act : staged_actions) host->enqueue_action(act);
++        for (const auto& note : staged_notices) host->enqueue_notice(note.text);
++        staged_out.clear();
++        staged_actions.clear();
++        staged_notices.clear();
 +        return true;
 +    }
 +
@@ -2008,6 +2052,7 @@ index 0000000..c140a9b
 +
 +        auto inst = std::make_unique<Instance>();
 +        inst->seq = ++next_instance_seq_;
++        inst->min_pkt_seq = in_pkt_seq_.load(std::memory_order_acquire) + 1;
 +        if (inst->start(this, m, std::move(matched))) {
 +            instances_.push_back(std::move(inst));
 +            changed = true;
@@ -2027,6 +2072,12 @@ index 0000000..c140a9b
 +    const uint64_t tick_deadline = monotonic_ms() + Instance::js_tick_budget_ms;
 +    bool ran_any = false;
 +    bool budget_ok = true;
++
++    if (inbound_overflowed_.exchange(false, std::memory_order_relaxed)) {
++        for (auto& inst : instances_) {
++            if (!inst->faulted) inst->release_held_controls();
++        }
++    }
 +
 +    // Run all 4 phases in circular order from phase_cursor_ so no phase (including
 +    // self-replenishing microtask chains) can starve another across ticks.
@@ -2053,6 +2104,10 @@ index 0000000..c140a9b
 +                bool packet_done = true;
 +                for (auto& inst : instances_) {
 +                    if (inst->seq < in_flight_inst_seq_) continue;
++                    if (in_flight_.pkt_seq < inst->min_pkt_seq) {
++                        in_flight_inst_seq_ = inst->seq + 1;
++                        continue;
++                    }
 +                    if (!inst->dispatch_midi(addr, in_flight_.packet, tick_deadline, ran_any)) {
 +                        in_flight_inst_seq_ = inst->seq;
 +                        packet_done = false;
@@ -2151,6 +2206,7 @@ index 0000000..c140a9b
 +void ControllerHost::shutdown() {
 +    instances_.clear();
 +    routing_dirty_ = false;
++    inbound_overflowed_.store(false, std::memory_order_relaxed);
 +    has_in_flight_ = false;
 +    in_flight_inst_seq_ = 0;
 +    phase_cursor_ = 0;
@@ -2228,10 +2284,12 @@ index 0000000..c140a9b
 +        if (in_count_ == max_inbound) {
 +            in_head_ = (in_head_ + 1) % max_inbound;
 +            --in_count_;
++            inbound_overflowed_.store(true, std::memory_order_relaxed);
 +        }
 +        const size_t tail = (in_head_ + in_count_) % max_inbound;
 +        copy_cstr(inbound_[tail].address, address);
 +        inbound_[tail].packet = packet;
++        inbound_[tail].pkt_seq = in_pkt_seq_.fetch_add(1, std::memory_order_relaxed) + 1;
 +        ++in_count_;
 +    }
 +    return consumed;
@@ -2298,6 +2356,17 @@ index 0000000..c140a9b
 +void ControllerHost::enqueue_action(const Action& action) {
 +    {
 +        std::lock_guard<std::mutex> lock(out_lock_);
++        // Deduplicate redundant release edges unless an intervening press/hold exists after them.
++        if (action.is_release()) {
++            for (size_t i = act_count_; i-- > 0;) {
++                const auto& e = actions_[(act_head_ + i) % max_actions];
++                if (e.kind == action.kind &&
++                    (action.kind == Action::Kind::Shift || std::strcmp(e.control, action.control) == 0)) {
++                    if (!e.down) return;
++                    break;
++                }
++            }
++        }
 +        // Coalesce consecutive matching same-direction KnobTurn deltas into the tail entry.
 +        if (action.kind == Action::Kind::KnobTurn && act_count_ > 0) {
 +            const size_t last = (act_head_ + act_count_ - 1) % max_actions;
@@ -2374,15 +2443,16 @@ index 0000000..c140a9b
 +} // namespace melodee::controllers
 diff --git a/src/melodee/controllers/controller_host.h b/src/melodee/controllers/controller_host.h
 new file mode 100644
-index 0000000..cbe5a10
+index 0000000..b8b3332
 --- /dev/null
 +++ b/src/melodee/controllers/controller_host.h
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,245 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 +#pragma once
 +#include "surface/midi.h"
 +#include <array>
++#include <atomic>
 +#include <cstdint>
 +#include <cstring>
 +#include <functional>
@@ -2563,6 +2633,7 @@ index 0000000..cbe5a10
 +    struct InboundMidi {
 +        char address[64] {};
 +        MidiPacket packet;
++        uint64_t pkt_seq = 0;
 +    };
 +
 +    static constexpr size_t max_inbound = 512;
@@ -2583,6 +2654,8 @@ index 0000000..cbe5a10
 +    std::vector<PortInfo> last_ports_;
 +    bool ports_known_ = false;
 +    bool routing_dirty_ = false;
++    std::atomic<bool> inbound_overflowed_ {false};
++    std::atomic<uint64_t> in_pkt_seq_ {0};
 +    uint64_t next_instance_seq_ = 0;
 +    bool has_in_flight_ = false;
 +    InboundMidi in_flight_ {};
@@ -3054,10 +3127,10 @@ index 03bb309..0d41ce0 100644
      settings_save_at = std::max<uint32_t>(now, 1) + 1000; // pots move in many steps: the card gets the last
  }
 diff --git a/src/melodee/shell/lights.cpp b/src/melodee/shell/lights.cpp
-index e1670f0..95c1e9a 100644
+index e1670f0..8002832 100644
 --- a/src/melodee/shell/lights.cpp
 +++ b/src/melodee/shell/lights.cpp
-@@ -392,15 +392,38 @@ void Shell::lights(SurfaceLights& lights, uint32_t now) {
+@@ -392,15 +392,64 @@ void Shell::lights(SurfaceLights& lights, uint32_t now) {
          context_.user_sounds = std::move(v.sounds);
      }
      ui_.user_sound_count = uint16_t(context_.user_sound_count(project_->tracks[ui_.track].engine));
@@ -3098,9 +3171,35 @@ index e1670f0..95c1e9a 100644
 +                    if (ui_.usb_role_rev == card_returned_usb_rev_) {
 +                        Settings disk;
 +                        disk.read(v.settings);
-+                        ui_.settings.usb_host_boot = disk.usb_host_boot;
++                        if (ui_.usb_host_boot_user_cleared && disk.usb_host_boot) {
++                            // Previous boot-flag clear was not persisted on disk: keep off and retry saving.
++                            ui_.settings.usb_host_boot = false;
++                            store_->save_settings(ui_.settings.text());
++                        } else {
++                            ui_.settings.usb_host_boot = disk.usb_host_boot;
++                        }
 +                    }
 +                }
++            }
++        }
++    }
++    if (store_) {
++        const uint64_t errs = store_->settings_write_errors();
++        if (errs != settings_write_errors_seen) {
++            settings_write_errors_seen = errs;
++            if (ui_.usb_host_boot_user_cleared) {
++                context_.notice(ui::Icon::Ban, "Card write failed");
++            }
++        }
++        const uint64_t oks = store_->settings_saves_ok();
++        if (oks != settings_saves_ok_seen) {
++            settings_saves_ok_seen = oks;
++            if (ui_.usb_host_boot_user_cleared) {
++                ProjectStore::View v;
++                store_->view(v);
++                Settings disk;
++                disk.read(v.settings);
++                if (!disk.usb_host_boot) ui_.usb_host_boot_user_cleared = false;
 +            }
          }
      }
@@ -3300,6 +3399,131 @@ index b583929..b30e258 100644
      dirty = true;
  }
  
+diff --git a/src/melodee/shell/project_store.cpp b/src/melodee/shell/project_store.cpp
+index fa6f830..dff90ca 100644
+--- a/src/melodee/shell/project_store.cpp
++++ b/src/melodee/shell/project_store.cpp
+@@ -148,13 +148,14 @@ std::string stock_settings_text() {
+ }
+ 
+ // Settings' text written into the stock app's settings file: the entries both have, in place; nothing added.
+-void write_stock_settings(const std::string& text) {
++bool write_stock_settings(const std::string& text) {
+     const auto bytes = read_file(stock_settings::file_path);
+-    if (bytes.empty()) return;
++    if (bytes.empty()) return false;
+     std::string xml(bytes.begin(), bytes.end());
+     Settings s;
+     s.read(text);
+-    if (stock_settings::write(xml, s)) write_whole(stock_settings::file_path, xml.data(), xml.size(), true);
++    if (stock_settings::write(xml, s)) return write_whole(stock_settings::file_path, xml.data(), xml.size(), true);
++    return true;
+ }
+ 
+ // The stock app's MIDI settings put into a project it is about to write, as it writes them into every project
+@@ -1336,8 +1337,17 @@ void ProjectStore::run(Request& r) {
+         remember(r.path);
+         break;
+     case Request::Kind::Settings:
+-        settings = r.path;
+-        write_settings(error);
++        if (write_settings_text(r.path, error)) {
++            settings = r.path;
++            settings_ok_.fetch_add(1, std::memory_order_release);
++            std::lock_guard<std::mutex> guard(lock);
++            known.settings_saves_ok = settings_ok_.load(std::memory_order_relaxed);
++        } else {
++            publish_message("Settings not saved");
++            settings_errs_.fetch_add(1, std::memory_order_release);
++            std::lock_guard<std::mutex> guard(lock);
++            known.settings_write_errors = settings_errs_.load(std::memory_order_relaxed);
++        }
+         break;
+     case Request::Kind::Rename: {
+         std::string name(r.bytes.begin(), r.bytes.end());
+@@ -1495,23 +1505,41 @@ void ProjectStore::lists_moved(const std::string& from, const std::string& to) {
+ }
+ 
+ void ProjectStore::write_settings(std::error_code& error) {
++    (void)write_settings_text(settings, error);
++}
++
++bool ProjectStore::write_settings_text(const std::string& candidate, std::error_code& error) {
+     if (app_profile().stock_projects) { // the stock app's settings file, its own entries only (shell/stock_settings.h)
+-        write_stock_settings(settings);
++        if (!write_stock_settings(candidate)) {
++            error = std::make_error_code(std::errc::io_error);
++            return false;
++        }
+         std::lock_guard<std::mutex> guard(lock);
+-        known.settings = settings;
+-        return;
++        known.settings = candidate;
++        return true;
++    }
++    if (root.empty()) {
++        error = std::make_error_code(std::errc::no_such_file_or_directory);
++        return false;
+     }
+     fs::create_directories(fs::path(root).parent_path(), error);
++    if (error) return false;
+     std::string text;
+     if (!start.empty()) text += "start=" + start + '\n';
+     if (!last.empty()) text += "last=" + last + '\n';
+-    text += settings;
++    text += candidate;
+     // Only when its text changed: a row that is not kept (USB HOST) saves with each press what is there already.
+     const std::string path = (fs::path(root).parent_path() / "settings").string();
+     const auto was = read_file(path);
+-    if (std::string(was.begin(), was.end()) != text) write_whole(path, text.data(), text.size(), true);
++    if (std::string(was.begin(), was.end()) != text) {
++        if (!write_whole(path, text.data(), text.size(), true)) {
++            error = std::make_error_code(std::errc::io_error);
++            return false;
++        }
++    }
+     std::lock_guard<std::mutex> guard(lock);
+-    known.settings = settings;
++    known.settings = candidate;
++    return true;
+ }
+ 
+ // FIND's list: names and dates alone, no file is opened. Folders the list hides are left out, and those deeper than
+diff --git a/src/melodee/shell/project_store.h b/src/melodee/shell/project_store.h
+index a17ab4c..70dc31a 100644
+--- a/src/melodee/shell/project_store.h
++++ b/src/melodee/shell/project_store.h
+@@ -232,10 +232,14 @@ public:
+         bool settings_read = false;      // the card's settings file has been read (or found missing)
+         std::vector<UserSound> sounds;   // Melodee/Sounds, by name
+         std::vector<std::string> folders; // every folder under the root, relative ("Live/Set 1"), by name
++        uint64_t settings_write_errors = 0;
++        uint64_t settings_saves_ok = 0;
+     };
+     void view(View& out) const;
+     unsigned generation() const { return changes.load(std::memory_order_acquire); }
+     unsigned saves() const { return saved.load(std::memory_order_acquire); }
++    uint64_t settings_write_errors() const { return settings_errs_.load(std::memory_order_acquire); }
++    uint64_t settings_saves_ok() const { return settings_ok_.load(std::memory_order_acquire); }
+ 
+ private:
+     struct Request {
+@@ -314,6 +318,7 @@ private:
+     std::string last;                           // service thread: the project last opened or saved
+     void remember(const std::string& path);     // service thread: `last`, written to the card when it changes
+     void write_settings(std::error_code& error);
++    bool write_settings_text(const std::string& candidate, std::error_code& error);
+     // Issue 182, service thread: STARRED and RECENT, read as the card is found.
+     std::vector<std::string> starred, recent;
+     void lists_read();
+@@ -337,6 +342,7 @@ private:
+     std::vector<ProjectFound> found; // under `lock`: FIND's list until take_found()
+     bool found_ready = false;
+     std::atomic<unsigned> changes {0}, saved {0};
++    std::atomic<uint64_t> settings_errs_ {0}, settings_ok_ {0};
+     std::atomic<unsigned> load_count {0};
+     std::atomic<bool> overview_used {false}; // use_overview()
+ };
 diff --git a/src/melodee/shell/settings.h b/src/melodee/shell/settings.h
 index b2016f5..309ed1f 100644
 --- a/src/melodee/shell/settings.h
@@ -3349,7 +3573,7 @@ index c9b8d1e..4bead9e 100644
  
  void Shell::main_volume_to(uint8_t value, uint32_t now) {
 diff --git a/src/melodee/shell/shell.h b/src/melodee/shell/shell.h
-index 461a796..21df020 100644
+index 461a796..edc8cf9 100644
 --- a/src/melodee/shell/shell.h
 +++ b/src/melodee/shell/shell.h
 @@ -85,6 +85,16 @@ public:
@@ -3369,7 +3593,7 @@ index 461a796..21df020 100644
      void midi(const MidiPortInfo& port, const MidiPacket& packet, uint32_t now_ms);
      void midi_lost();
      void midi_output(MidiOutput& out, MidiIo::Clock::time_point now, uint32_t now_ms);
-@@ -294,6 +304,11 @@ private:
+@@ -294,6 +304,13 @@ private:
      MidiIo midi_io;
      unsigned store_seen = ~0u, settings_seen = ~0u, sounds_seen = ~0u;
      bool settings_loaded = false;
@@ -3377,6 +3601,8 @@ index 461a796..21df020 100644
 +    bool card_returned_sync_ = false;
 +    unsigned card_returned_after_gen_ = 0;
 +    uint32_t card_returned_usb_rev_ = 0;
++    uint64_t settings_write_errors_seen = 0;
++    uint64_t settings_saves_ok_seen = 0;
 +    void apply_usb_host_boot();
      bool open_seq_ = false; // the project just loaded was saved in SEQ (issue 201)
      int leave_after_save = -1; // the save (its number, Context::save_state(); 0 none) to wait for before leaving; -1 not leaving
@@ -3415,10 +3641,10 @@ index caf7bd6..3ca3a69 100644
  inline void release_pots(UiState& ui) { for (auto& pot : ui.pots) release(pot); }
 diff --git a/tests/controllers.cpp b/tests/controllers.cpp
 new file mode 100644
-index 0000000..47bb7e1
+index 0000000..dc12eb8
 --- /dev/null
 +++ b/tests/controllers.cpp
-@@ -0,0 +1,1036 @@
+@@ -0,0 +1,1208 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 +// Host unit tests for src/melodee/controllers/controller_host.{h,cpp} (QuickJS 2025-04-26),
@@ -4332,6 +4558,178 @@ index 0000000..47bb7e1
 +        }
 +        check(saw_q_midi && saw_q_tmr && saw_q_st && saw_busy_st,
 +              "4-phase rotation prevented Promise chain from starving MIDI, timers, or state");
++    }
++
++    // 8. Inbound overflow held-control recovery, release deduplication, and staged startup cleanup
++    {
++        // (a) Startup failure staging: eval throw & onConnect timeout leak zero MIDI/actions/notices
++        const auto dir_fail = tmp_root / "safety_startup_staging";
++        const auto drv_throw = dir_fail / "eval-throw";
++        write_text(drv_throw / "controller.json", R"({
++            "api_version": 1,
++            "id": "eval-throw",
++            "name": "Eval Throw",
++            "entry": "driver.js",
++            "ports": { "ctrl": { "match": ["StageFail1"] } }
++        })");
++        write_text(drv_throw / "driver.js", R"(
++            host.sendMidi("ctrl", [0xF0, 0x01, 0xF7]);
++            host.action("press", { control: "play", down: true });
++            host.notice("SHOULD_NOT_LEAK");
++            throw new Error("init failed");
++        )");
++
++        const auto drv_hang = dir_fail / "connect-hang";
++        write_text(drv_hang / "controller.json", R"({
++            "api_version": 1,
++            "id": "connect-hang",
++            "name": "Connect Hang",
++            "entry": "driver.js",
++            "ports": { "ctrl": { "match": ["StageFail2"] } }
++        })");
++        write_text(drv_hang / "driver.js", R"(
++            host.onConnect(function() {
++                host.sendMidi("ctrl", [0xF0, 0x02, 0xF7]);
++                host.action("shift", { held: true });
++                host.notice("SHOULD_NOT_LEAK_CONNECT");
++                while (true) {}
++            });
++        )");
++
++        ControllerHost fail_host;
++        std::vector<std::string> fail_logs;
++        fail_host.set_log_sink([&](const std::string&, const std::string& msg) { fail_logs.push_back(msg); });
++        fail_host.set_controllers_dir(dir_fail.string());
++        std::vector<PortInfo> fail_ports = {
++            {"hw:5,0,0", "StageFail1", "StageFail1 CTRL", "usb", true, true, false},
++            {"hw:5,1,0", "StageFail2", "StageFail2 CTRL", "usb", true, true, false},
++        };
++        fail_host.update_ports(fail_ports, 100);
++        check(fail_host.active_count() == 0, "failing startup drivers did not attach");
++        check(drain_outbound(fail_host).empty(), "failed startup leaked zero outbound MIDI");
++        check(drain_actions(fail_host).empty(), "failed startup leaked zero actions");
++        auto fail_notices = drain_notices(fail_host);
++        const bool leaked_script_notice = std::any_of(fail_notices.begin(), fail_notices.end(), [](const std::string& s) {
++            return s.find("SHOULD_NOT_LEAK") != std::string::npos;
++        });
++        check(!leaked_script_notice, "failed startup leaked zero script notices");
++
++        // (b) Inbound overflow recovery + duplicate release deduplication
++        const auto dir_ovf = tmp_root / "safety_inbound_overflow";
++        const auto drv_ovf = dir_ovf / "ovf-drv";
++        write_text(drv_ovf / "controller.json", R"({
++            "api_version": 1,
++            "id": "ovf-drv",
++            "name": "Overflow & Dedup",
++            "entry": "driver.js",
++            "ports": { "ctrl": { "match": ["OvfDev"] } },
++            "consume_ports": ["ctrl"]
++        })");
++        write_text(drv_ovf / "driver.js", R"(
++            host.onMidi("ctrl", function(bytes) {
++                if (bytes[0] === 0xB0 && bytes[1] === 0x01) {
++                    host.action("shift", { held: true });
++                } else if (bytes[0] === 0xB0 && bytes[1] === 0x02) {
++                    host.action("shift", { held: false });
++                    for (var i = 0; i < 256; i++) {
++                        host.action("press", { control: "minus", down: false });
++                    }
++                }
++            });
++        )");
++
++        ControllerHost host;
++        host.set_controllers_dir(dir_ovf.string());
++        std::vector<PortInfo> ports = {{"hw:5,2,0", "OvfDev", "OvfDev CTRL", "usb", true, true, false}};
++        host.update_ports(ports, 100);
++        check(host.active_count() == 1, "ovf-drv attached");
++
++        // 1) Dedup: shift=false followed by 256 duplicate minus releases -> only 2 actions queued
++        host.on_midi("hw:5,2,0", make_packet({0xB0, 0x02, 0x01}));
++        host.tick(110);
++        auto dedup = drain_actions(host);
++        check(dedup.size() == 2 &&
++                  dedup[0].kind == Action::Kind::Shift && !dedup[0].down &&
++                  dedup[1].kind == Action::Kind::Press && std::string_view(dedup[1].control) == "minus" && !dedup[1].down,
++              "duplicate minus releases deduplicated while preserving shift=false");
++
++        // 2) Hold shift, then overflow the 512-entry inbound ring before tick()
++        host.on_midi("hw:5,2,0", make_packet({0xB0, 0x01, 0x7F}));
++        host.tick(120);
++        auto held = drain_actions(host);
++        check(held.size() == 1 && held[0].kind == Action::Kind::Shift && held[0].down, "shift held before overflow");
++
++        for (int i = 0; i < 520; ++i) {
++            host.on_midi("hw:5,2,0", make_packet({0x90, 60, 0}));
++        }
++        host.tick(130);
++        auto recovered = drain_actions(host);
++        const bool shift_released = std::any_of(recovered.begin(), recovered.end(), [](const Action& a) {
++            return a.kind == Action::Kind::Shift && !a.down;
++        });
++        check(shift_released, "inbound ring overflow automatically released held shift on tick");
++    }
++
++    // 9. Replacement controller instance must never see pre-connect queued or in-flight MIDI
++    {
++        const auto dir = tmp_root / "safety_replacement_pkt_seq";
++        const auto drv_a = dir / "ctrl-a";
++        write_text(drv_a / "controller.json", R"({
++            "api_version": 1,
++            "id": "ctrl-a",
++            "name": "Initial",
++            "entry": "driver.js",
++            "ports": { "ctrl": { "match": ["ReplDev"] } },
++            "consume_ports": ["ctrl"]
++        })");
++        write_text(drv_a / "driver.js", R"(
++            function burn(ms) {
++                var end = Date.now() + ms;
++                while (Date.now() < end) {}
++            }
++            host.onMidi("ctrl", function(bytes) {
++                burn(15);
++                host.notice("OLD1:" + bytes[2]);
++            });
++            host.onMidi("ctrl", function(bytes) {
++                host.notice("OLD2:" + bytes[2]);
++            });
++        )");
++
++        ControllerHost host;
++        host.set_controllers_dir(dir.string());
++        std::vector<PortInfo> ports = {{"hw:5,3,0", "ReplDev", "ReplDev CTRL", "usb", true, true, false}};
++        host.update_ports(ports, 100);
++        check(host.active_count() == 1, "initial replacement-test driver attached");
++
++        // Queue TWO packets while initial driver is attached:
++        // packet 11 pauses mid-packet after OLD1:11, leaving packet 22 STILL queued in inbound_.
++        host.on_midi("hw:5,3,0", make_packet({0xB0, 0x01, 11}));
++        host.on_midi("hw:5,3,0", make_packet({0xB0, 0x01, 22}));
++        host.tick(110);
++        auto before_replace = drain_notices(host);
++        check(before_replace.size() == 1 && before_replace[0] == "OLD1:11",
++              "initial driver paused mid-packet with second pre-connect packet still queued");
++
++        // Hot-unplug then re-plug on the same port WITHOUT rescan(): in-flight packet 11
++        // and queued pre-connect packet 22 remain in flight / inbound_!
++        host.update_ports({}, 120);
++        host.update_ports(ports, 130);
++        check(host.active_count() == 1, "replacement driver attached");
++
++        // Send post-connect packet 55 and drain everything
++        host.on_midi("hw:5,3,0", make_packet({0xB0, 0x01, 55}));
++        host.tick(140);
++        host.tick(150);
++        auto repl_notices = drain_notices(host);
++        const bool saw_pre_11 = std::find(repl_notices.begin(), repl_notices.end(), "OLD1:11") != repl_notices.end() ||
++                                std::find(repl_notices.begin(), repl_notices.end(), "OLD2:11") != repl_notices.end();
++        const bool saw_pre_22 = std::find(repl_notices.begin(), repl_notices.end(), "OLD1:22") != repl_notices.end() ||
++                                std::find(repl_notices.begin(), repl_notices.end(), "OLD2:22") != repl_notices.end();
++        const bool saw_post_55 = std::find(repl_notices.begin(), repl_notices.end(), "OLD1:55") != repl_notices.end() &&
++                                 std::find(repl_notices.begin(), repl_notices.end(), "OLD2:55") != repl_notices.end();
++        check(!saw_pre_11 && !saw_pre_22 && saw_post_55,
++              "replacement instance skipped pre-connect in-flight & queued packets and received post-connect packet");
 +    }
 +
 +    // 3. Listener & timer caps + clearInterval reuse + re-entrant onConnect
