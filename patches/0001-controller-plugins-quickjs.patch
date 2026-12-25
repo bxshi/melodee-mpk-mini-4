@@ -816,10 +816,10 @@ index 0000000..c236578
 +} // namespace melodee
 diff --git a/src/melodee/controllers/controller_host.cpp b/src/melodee/controllers/controller_host.cpp
 new file mode 100644
-index 0000000..4e0725d
+index 0000000..c140a9b
 --- /dev/null
 +++ b/src/melodee/controllers/controller_host.cpp
-@@ -0,0 +1,1532 @@
+@@ -0,0 +1,1552 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 +#include "melodee/controllers/controller_host.h"
@@ -1814,10 +1814,7 @@ index 0000000..4e0725d
 +        }
 +        JS_FreeValue(ctx, role_v);
 +        JS_FreeValue(ctx, u8);
-+        if (completed) {
-+            midi_resume_idx = 0;
-+            pump_jobs(tick_deadline, &ran_any);
-+        }
++        if (completed) midi_resume_idx = 0;
 +        return completed;
 +    }
 +
@@ -1852,7 +1849,6 @@ index 0000000..4e0725d
 +                ran_any = true;
 +                call_fn(fn, 0, nullptr, "setInterval");
 +                JS_FreeValue(ctx, fn);
-+                if (!pump_jobs(tick_deadline, &ran_any)) return false;
 +            }
 +        }
 +        return true;
@@ -1892,7 +1888,6 @@ index 0000000..4e0725d
 +            state_sent = true;
 +            state_pending = false;
 +            state_resume_idx = 0;
-+            pump_jobs(tick_deadline, &ran_any);
 +        }
 +        return completed;
 +    }
@@ -2033,17 +2028,10 @@ index 0000000..4e0725d
 +    bool ran_any = false;
 +    bool budget_ok = true;
 +
-+    // 0. Drain any pending JS microtasks left from a previous budgeted tick.
-+    for (auto& inst : instances_) {
-+        if (!inst->pump_jobs(tick_deadline, &ran_any)) {
-+            budget_ok = false;
-+            break;
-+        }
-+    }
-+
-+    // Run phases in circular order from phase_cursor_ so no phase can starve another across ticks.
-+    for (unsigned p = 0; p < 3 && budget_ok; ++p) {
-+        const unsigned phase = (phase_cursor_ + p) % 3;
++    // Run all 4 phases in circular order from phase_cursor_ so no phase (including
++    // self-replenishing microtask chains) can starve another across ticks.
++    for (unsigned p = 0; p < 4 && budget_ok; ++p) {
++        const unsigned phase = (phase_cursor_ + p) % 4;
 +        if (phase == 0) {
 +            // 1. Drain inbound MIDI queue: dequeue into in_flight_ BEFORE JS dispatch,
 +            //    tracking stable instance seq across hotplug.
@@ -2099,24 +2087,54 @@ index 0000000..4e0725d
 +                if (budget_ok) timer_inst_cursor_ = (start + 1) % n;
 +            }
 +        } else if (phase == 2 && state) {
-+            // 3. Push state diffs to onState listeners.
-+            for (auto& inst : instances_) {
-+                if (!Instance::can_start_callback(tick_deadline, ran_any)) {
-+                    budget_ok = false;
-+                    break;
++            // 3. Push state diffs to onState listeners with fair instance rotation.
++            const size_t n = instances_.size();
++            if (n > 0) {
++                const size_t start = state_inst_cursor_ % n;
++                for (size_t k = 0; k < n; ++k) {
++                    const size_t idx = (start + k) % n;
++                    if (!Instance::can_start_callback(tick_deadline, ran_any)) {
++                        state_inst_cursor_ = idx;
++                        budget_ok = false;
++                        break;
++                    }
++                    if (!instances_[idx]->push_state(*state, tick_deadline, ran_any)) {
++                        state_inst_cursor_ = idx;
++                        budget_ok = false;
++                        break;
++                    }
 +                }
-+                if (!inst->push_state(*state, tick_deadline, ran_any)) {
-+                    budget_ok = false;
-+                    break;
++                if (budget_ok) state_inst_cursor_ = (start + 1) % n;
++            }
++        } else if (phase == 3) {
++            // 4. Drain pending QuickJS microtasks / jobs with fair instance rotation.
++            const size_t n = instances_.size();
++            if (n > 0) {
++                const size_t start = job_inst_cursor_ % n;
++                for (size_t k = 0; k < n; ++k) {
++                    const size_t idx = (start + k) % n;
++                    auto& inst = instances_[idx];
++                    if (!inst->rt || inst->faulted || !JS_IsJobPending(inst->rt)) continue;
++                    if (!Instance::can_start_callback(tick_deadline, ran_any)) {
++                        job_inst_cursor_ = idx;
++                        budget_ok = false;
++                        break;
++                    }
++                    if (!inst->pump_jobs(tick_deadline, &ran_any)) {
++                        job_inst_cursor_ = (idx + 1) % n;
++                        budget_ok = false;
++                        break;
++                    }
 +                }
++                if (budget_ok) job_inst_cursor_ = (start + 1) % n;
 +            }
 +        }
 +        if (!budget_ok) {
-+            phase_cursor_ = (phase + 1) % 3;
++            phase_cursor_ = (phase + 1) % 4;
 +        }
 +    }
 +
-+    // 4. Clean up newly faulted instances (free callbacks & timers, keep consume_ports claimed).
++    // 5. Clean up newly faulted instances (free callbacks & timers, keep consume_ports claimed).
 +    for (auto& inst : instances_) {
 +        if (inst->faulted && (!inst->on_midi.empty() || !inst->timers.empty() || !inst->on_state.empty())) {
 +            inst->free_callbacks();
@@ -2137,6 +2155,8 @@ index 0000000..4e0725d
 +    in_flight_inst_seq_ = 0;
 +    phase_cursor_ = 0;
 +    timer_inst_cursor_ = 0;
++    state_inst_cursor_ = 0;
++    job_inst_cursor_ = 0;
 +    rebuild_routing_tables();
 +    std::lock_guard<std::mutex> lock(in_lock_);
 +    in_head_ = 0;
@@ -2354,10 +2374,10 @@ index 0000000..4e0725d
 +} // namespace melodee::controllers
 diff --git a/src/melodee/controllers/controller_host.h b/src/melodee/controllers/controller_host.h
 new file mode 100644
-index 0000000..379d88d
+index 0000000..cbe5a10
 --- /dev/null
 +++ b/src/melodee/controllers/controller_host.h
-@@ -0,0 +1,239 @@
+@@ -0,0 +1,241 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 +#pragma once
@@ -2569,6 +2589,8 @@ index 0000000..379d88d
 +    uint64_t in_flight_inst_seq_ = 0;
 +    unsigned phase_cursor_ = 0;
 +    size_t timer_inst_cursor_ = 0;
++    size_t state_inst_cursor_ = 0;
++    size_t job_inst_cursor_ = 0;
 +    uint64_t current_now_ms_ = 0;
 +
 +    mutable std::mutex route_lock_;
@@ -2970,28 +2992,30 @@ index feed9dc..cdbbcac 100644
  std::array<Binding, 3> base_bindings(const Project& project, const UiState& ui, const Pattern& pattern);
  std::array<Binding, 3> shift_bindings(const Project& project, const UiState& ui, const Pattern& pattern);
 diff --git a/src/melodee/shell/context.cpp b/src/melodee/shell/context.cpp
-index 03bb309..929dfe9 100644
+index 03bb309..0d41ce0 100644
 --- a/src/melodee/shell/context.cpp
 +++ b/src/melodee/shell/context.cpp
-@@ -336,6 +336,8 @@ void Context::switch_to(const Project& next, const PatternBank& bank, const std:
+@@ -336,6 +336,9 @@ void Context::switch_to(const Project& next, const PatternBank& bank, const std:
      ++heavy_serial;
      auto keep = ui.pots;
      auto settings = ui.settings; // Melodee's own: they belong to no project
 +    const bool usb_port_user_set = ui.usb_port_user_set;
++    const bool usb_host_boot_user_cleared = ui.usb_host_boot_user_cleared;
 +    const uint32_t usb_role_rev = ui.usb_role_rev;
      auto pads_down = ui.held_pads; // the hand on the pads stays where it is
      // The browser's rows, cursor and drive: the library's folder in view, which a project does not change. The shell
      // copies them in only when the listing changes, so a new UiState would show an empty folder until then.
-@@ -352,6 +354,8 @@ void Context::switch_to(const Project& next, const PatternBank& bank, const std:
+@@ -352,6 +355,9 @@ void Context::switch_to(const Project& next, const PatternBank& bank, const std:
      ui.pots = keep;
      ui.held_pads = pads_down;
      ui.settings = settings;
 +    ui.usb_port_user_set = usb_port_user_set;
++    ui.usb_host_boot_user_cleared = usb_host_boot_user_cleared;
 +    ui.usb_role_rev = usb_role_rev;
      ui.files_cursor = files_cursor; ui.files_count = files_count; ui.files_drive = files_drive;
      ui.project_cursor = project_cursor; ui.project_rows = project_rows;
      if (!path.empty()) project_list_opened = false; // it opens next on the project loaded (issue 178)
-@@ -1577,7 +1581,12 @@ void Context::change_setting(unsigned row, int way) {
+@@ -1577,7 +1583,17 @@ void Context::change_setting(unsigned row, int way) {
      if (row == Settings::MuteKind) send_mute_kind();
      if (row == Settings::SliceFade) send_slice_fade();
      if (row == Settings::MetronomeSound) send_click(true); // heard as it is picked
@@ -2999,13 +3023,18 @@ index 03bb309..929dfe9 100644
 +    if (row == Settings::UsbPort) {
 +        ui.usb_port_user_set = true;
 +        ++ui.usb_role_rev;
-+        if (ui.settings.usb_port == 0) ui.settings.usb_host_boot = false;
++        if (ui.settings.usb_port == 0) {
++            ui.settings.usb_host_boot = false;
++            ui.usb_host_boot_user_cleared = true;
++        } else {
++            ui.usb_host_boot_user_cleared = false;
++        }
 +        apply_usb_port();
 +    }
      if (row == Settings::UsbDevOut || row == Settings::UsbDevLevel || row == Settings::UsbDevGain) ui.settings.keep_usb_device();
      if (store) store->save_settings(ui.settings.text());
  }
-@@ -1629,7 +1638,12 @@ void Context::set_setting(unsigned row, unsigned value) {
+@@ -1629,7 +1645,17 @@ void Context::set_setting(unsigned row, unsigned value) {
      if (row == Settings::MuteKind) send_mute_kind();
      if (row == Settings::SliceFade) send_slice_fade();
      if (row == Settings::MetronomeSound) send_click(true); // heard as it is picked
@@ -3013,17 +3042,22 @@ index 03bb309..929dfe9 100644
 +    if (row == Settings::UsbPort) {
 +        ui.usb_port_user_set = true;
 +        ++ui.usb_role_rev;
-+        if (ui.settings.usb_port == 0) ui.settings.usb_host_boot = false;
++        if (ui.settings.usb_port == 0) {
++            ui.settings.usb_host_boot = false;
++            ui.usb_host_boot_user_cleared = true;
++        } else {
++            ui.usb_host_boot_user_cleared = false;
++        }
 +        apply_usb_port();
 +    }
      if (row == Settings::UsbDevOut || row == Settings::UsbDevLevel || row == Settings::UsbDevGain) ui.settings.keep_usb_device();
      settings_save_at = std::max<uint32_t>(now, 1) + 1000; // pots move in many steps: the card gets the last
  }
 diff --git a/src/melodee/shell/lights.cpp b/src/melodee/shell/lights.cpp
-index e1670f0..d0ecf3b 100644
+index e1670f0..95c1e9a 100644
 --- a/src/melodee/shell/lights.cpp
 +++ b/src/melodee/shell/lights.cpp
-@@ -392,15 +392,35 @@ void Shell::lights(SurfaceLights& lights, uint32_t now) {
+@@ -392,15 +392,38 @@ void Shell::lights(SurfaceLights& lights, uint32_t now) {
          context_.user_sounds = std::move(v.sounds);
      }
      ui_.user_sound_count = uint16_t(context_.user_sound_count(project_->tracks[ui_.track].engine));
@@ -3047,13 +3081,16 @@ index e1670f0..d0ecf3b 100644
 +            store_->view(v);
 +            if (v.settings_read) {
 +                if (!settings_loaded) {
-+                    const bool preserve_boot = ui_.usb_port_user_set;
-+                    const bool manual_boot = ui_.settings.usb_host_boot;
++                    Settings disk;
++                    disk.read(v.settings);
++                    const bool disk_had_boot = disk.usb_host_boot;
++                    ui_.settings.usb_host_boot = false;
 +                    ui_.settings.read(v.settings);
-+                    if (preserve_boot) ui_.settings.usb_host_boot = manual_boot;
++                    if (ui_.usb_host_boot_user_cleared) ui_.settings.usb_host_boot = false;
 +                    settings_loaded = true; context_.send_click(); context_.send_repeat_velocity(); context_.send_mute_kind(); context_.send_slice_fade();
 +                    main_volume_from_settings();
 +                    apply_usb_host_boot();
++                    if (ui_.usb_host_boot_user_cleared && disk_had_boot) store_->save_settings(ui_.settings.text());
 +                    if (ui_.settings.usage_log) context_.usage.start(now, (long long)std::time(nullptr), melodee_version(), ui_.settings.full_features);
 +                } else {
 +                    card_returned_sync_ = false;
@@ -3345,7 +3382,7 @@ index 461a796..21df020 100644
      int leave_after_save = -1; // the save (its number, Context::save_state(); 0 none) to wait for before leaving; -1 not leaving
      bool off_after_save = false; // and then turn the MPC off instead of starting the stock app
 diff --git a/src/melodee/shell/ui_state.h b/src/melodee/shell/ui_state.h
-index caf7bd6..0329d06 100644
+index caf7bd6..3ca3a69 100644
 --- a/src/melodee/shell/ui_state.h
 +++ b/src/melodee/shell/ui_state.h
 @@ -766,6 +766,15 @@ struct UiState {
@@ -3364,23 +3401,24 @@ index caf7bd6..0329d06 100644
      // Record's input rows for a device's wheel (shell/input_rows.h): the row in hand (source, gain, monitor, start,
      // length), and whether the wheel turns its value (gain and start, after a push) instead of moving.
      uint8_t record_row = 0;
-@@ -877,6 +886,10 @@ struct UiState {
+@@ -877,6 +886,11 @@ struct UiState {
      // (SHIFT -) beside it (Context::undo_notice); Erased adds the bin glyph. notice() sets None.
      enum class NoticeUndo : uint8_t { None, Erased, Changed };
      NoticeUndo notice_undo = NoticeUndo::None;
 +    // Set when the user explicitly toggles Settings > SYSTEM > USB host in this session,
 +    // so a delayed card load of usb_host_boot=1 does not override their choice.
 +    bool usb_port_user_set = false;
++    bool usb_host_boot_user_cleared = false;
 +    uint32_t usb_role_rev = 0;
  };
  // What the three pots turn changed under them (a new page of values): each picks its value up again.
  inline void release_pots(UiState& ui) { for (auto& pot : ui.pots) release(pot); }
 diff --git a/tests/controllers.cpp b/tests/controllers.cpp
 new file mode 100644
-index 0000000..4460994
+index 0000000..47bb7e1
 --- /dev/null
 +++ b/tests/controllers.cpp
-@@ -0,0 +1,948 @@
+@@ -0,0 +1,1036 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 +// Host unit tests for src/melodee/controllers/controller_host.{h,cpp} (QuickJS 2025-04-26),
@@ -4206,6 +4244,94 @@ index 0000000..4460994
 +        const bool saw_t1 = std::find(t_first.begin(), t_first.end(), "T1") != t_first.end();
 +        const bool saw_t2 = std::find(t_second.begin(), t_second.end(), "T2") != t_second.end();
 +        check(saw_t1 && saw_t2, "timer rotation advanced fairly from T1 to T2 across budgeted ticks");
++    }
++
++    // 7. Self-replenishing Promise microtask chain does not starve other controllers' MIDI/timers/state
++    {
++        const auto dir = tmp_root / "safety_promise_rotation";
++        const auto drv_busy = dir / "a-busy";
++        const auto drv_quiet = dir / "b-quiet";
++        write_text(drv_busy / "controller.json", R"({
++            "api_version": 1,
++            "id": "a-busy",
++            "name": "Busy",
++            "entry": "driver.js",
++            "ports": { "ctrl": { "match": ["BusyDev"] } },
++            "consume_ports": ["ctrl"]
++        })");
++        write_text(drv_busy / "driver.js", R"(
++            function burn(ms) {
++                var end = Date.now() + ms;
++                while (Date.now() < end) {}
++            }
++            var jobCount = 0;
++            function step() {
++                jobCount++;
++                burn(15);
++                if (jobCount < 6) Promise.resolve().then(step);
++            }
++            host.onMidi("ctrl", function() {
++                Promise.resolve().then(step);
++            });
++            host.onState(function(st) {
++                host.notice("BUSY_ST:" + st.trackIndex);
++            });
++        )");
++
++        write_text(drv_quiet / "controller.json", R"({
++            "api_version": 1,
++            "id": "b-quiet",
++            "name": "Quiet",
++            "entry": "driver.js",
++            "ports": { "ctrl": { "match": ["QuietDev"] } },
++            "consume_ports": ["ctrl"]
++        })");
++        write_text(drv_quiet / "driver.js", R"(
++            host.onMidi("ctrl", function(bytes) {
++                host.notice("Q_MIDI:" + bytes[2]);
++            });
++            host.setInterval(10, function() {
++                host.notice("Q_TMR");
++            });
++            host.onState(function(st) {
++                host.notice("Q_ST:" + st.trackIndex);
++            });
++        )");
++
++        ControllerHost host;
++        host.set_controllers_dir(dir.string());
++        std::vector<PortInfo> ports = {
++            {"hw:6,0,0", "BusyDev", "BusyDev CTRL", "usb", true, true, false},
++            {"hw:6,1,0", "QuietDev", "QuietDev CTRL", "usb", true, true, false},
++        };
++        host.update_ports(ports, 100);
++        check(host.active_count() == 2, "promise-rotation controllers attached");
++
++        // Kick off self-replenishing Promise chain first, then feed MIDI + Timer + State while it runs
++        host.on_midi("hw:6,0,0", make_packet({0xB0, 0x01, 1}));
++        host.tick(105);
++
++        host.on_midi("hw:6,1,0", make_packet({0xB0, 0x01, 77}));
++
++        HostState st;
++        st.track_index = 4;
++
++        bool saw_q_midi = false;
++        bool saw_q_tmr = false;
++        bool saw_q_st = false;
++        bool saw_busy_st = false;
++        // Run 2 ticks while the Promise chain is still churning to prove MIDI, Timers, and State are not starved.
++        for (int t = 0; t < 2; ++t) {
++            host.tick(uint64_t(120 + t * 20), &st);
++            for (const auto& n : drain_notices(host)) {
++                if (n == "Q_MIDI:77") saw_q_midi = true;
++                if (n == "Q_TMR") saw_q_tmr = true;
++                if (n == "Q_ST:4") saw_q_st = true;
++                if (n == "BUSY_ST:4") saw_busy_st = true;
++            }
++        }
++        check(saw_q_midi && saw_q_tmr && saw_q_st && saw_busy_st,
++              "4-phase rotation prevented Promise chain from starving MIDI, timers, or state");
 +    }
 +
 +    // 3. Listener & timer caps + clearInterval reuse + re-entrant onConnect
