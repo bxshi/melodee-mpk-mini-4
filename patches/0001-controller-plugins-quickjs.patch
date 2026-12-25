@@ -816,10 +816,10 @@ index 0000000..c236578
 +} // namespace melodee
 diff --git a/src/melodee/controllers/controller_host.cpp b/src/melodee/controllers/controller_host.cpp
 new file mode 100644
-index 0000000..26ed63e
+index 0000000..7da2a26
 --- /dev/null
 +++ b/src/melodee/controllers/controller_host.cpp
-@@ -0,0 +1,1377 @@
+@@ -0,0 +1,1487 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 +#include "melodee/controllers/controller_host.h"
@@ -848,6 +848,20 @@ index 0000000..26ed63e
 +    const size_t len = std::min(src.size(), N - 1);
 +    if (len > 0) std::memcpy(dst, src.data(), len);
 +    dst[len] = '\0';
++}
++
++static constexpr const char* kSupportedPressControls[] = {
++    "wheel_push", "minus", "plus", "play", "stop", "play_continue",
++    "record", "sample_record", "overdub", "loop", "undo", "redo",
++    "quantize", "rec_quantize", "capture", "tap_tempo", "metronome",
++    "panic", "bank_next", "back",
++};
++
++int press_control_index(std::string_view ctl) {
++    for (size_t i = 0; i < std::size(kSupportedPressControls); ++i) {
++        if (ctl == kSupportedPressControls[i]) return int(i);
++    }
++    return -1;
 +}
 +
 +std::string ports_signature(const std::unordered_map<std::string, MatchedPort>& matched) {
@@ -1310,12 +1324,16 @@ index 0000000..26ed63e
 +    static constexpr uint64_t js_tick_budget_ms = 60;
 +
 +    bool state_sent = false;
++    bool state_pending = false;
++    size_t state_resume_idx = 0;
++    size_t midi_resume_idx = 0;
 +    HostState last_state;
++    HostState pending_state;
 +    bool connected = false;
 +    bool faulted = false;
 +    uint64_t call_deadline_ms = 0;
 +    bool held_shift = false;
-+    std::vector<std::string> held_press_controls;
++    uint32_t held_press_mask = 0;
 +
 +    bool listens_to_role(const std::string& role) const {
 +        if (faulted) return false;
@@ -1334,14 +1352,18 @@ index 0000000..26ed63e
 +            a.down = false;
 +            host->enqueue_action(a);
 +        }
-+        for (const auto& ctl : held_press_controls) {
-+            Action a;
-+            a.kind = Action::Kind::Press;
-+            copy_cstr(a.control, ctl);
-+            a.down = false;
-+            host->enqueue_action(a);
++        if (held_press_mask) {
++            for (size_t i = 0; i < std::size(kSupportedPressControls); ++i) {
++                if ((held_press_mask >> i) & 1u) {
++                    Action a;
++                    a.kind = Action::Kind::Press;
++                    copy_cstr(a.control, kSupportedPressControls[i]);
++                    a.down = false;
++                    host->enqueue_action(a);
++                }
++            }
++            held_press_mask = 0;
 +        }
-+        held_press_controls.clear();
 +    }
 +
 +    void free_callbacks() {
@@ -1415,11 +1437,12 @@ index 0000000..26ed63e
 +        }
 +    }
 +
-+    void pump_jobs() {
-+        if (!rt || faulted) return;
++    bool pump_jobs(uint64_t tick_deadline = 0) {
++        if (!rt || faulted) return true;
 +        CallBudget budget(this);
 +        JSContext* job_ctx = nullptr;
 +        for (int n = 0; n < 64 && !faulted; ++n) {
++            if (tick_deadline && monotonic_ms() >= tick_deadline) return false;
 +            int res = JS_ExecutePendingJob(rt, &job_ctx);
 +            if (res == 0) break;
 +            if (res < 0 && job_ctx) {
@@ -1428,6 +1451,7 @@ index 0000000..26ed63e
 +                break;
 +            }
 +        }
++        return true;
 +    }
 +
 +    void call_fn(JSValueConst fn, int argc, JSValueConst* argv, const char* where) {
@@ -1500,9 +1524,10 @@ index 0000000..26ed63e
 +        OutboundMidi out;
 +        copy_cstr(out.address, it->second.output_address);
 +        if (!extract_midi_bytes(ctx, argv[1], out.packet)) {
-+            self->host->emit_log(self->manifest.id, "sendMidi(" + role + "): invalid or >256-byte payload");
++            if (!self->faulted) self->host->emit_log(self->manifest.id, "sendMidi(" + role + "): invalid or >256-byte payload");
 +            return JS_FALSE;
 +        }
++        if (self->faulted) return JS_FALSE;
 +        self->host->enqueue_outbound(out);
 +        return JS_TRUE;
 +    }
@@ -1513,6 +1538,7 @@ index 0000000..26ed63e
 +        const std::string name = js_to_string(ctx, argv[0]);
 +        JSValueConst arg = argc >= 2 ? argv[1] : JS_UNDEFINED;
 +        Action a;
++        int press_idx = -1;
 +        if (name == "knob_turn") {
 +            a.kind = Action::Kind::KnobTurn;
 +            copy_cstr(a.layer, "page");
@@ -1547,24 +1573,30 @@ index 0000000..26ed63e
 +                get_prop_string(ctx, arg, "control", ctl);
 +                get_prop_bool(ctx, arg, "down", a.down);
 +            }
-+            copy_cstr(a.control, ctl);
-+            if (!ctl.empty()) {
-+                auto it = std::find(self->held_press_controls.begin(), self->held_press_controls.end(), ctl);
-+                if (a.down) {
-+                    if (it == self->held_press_controls.end()) self->held_press_controls.push_back(ctl);
-+                } else if (it != self->held_press_controls.end()) {
-+                    self->held_press_controls.erase(it);
-+                }
++            if (self->faulted) return JS_UNDEFINED;
++            press_idx = press_control_index(ctl);
++            if (press_idx < 0) {
++                self->host->emit_log(self->manifest.id, "unknown press control: " + ctl);
++                return JS_UNDEFINED;
 +            }
++            copy_cstr(a.control, kSupportedPressControls[size_t(press_idx)]);
 +        } else if (name == "shift") {
 +            a.kind = Action::Kind::Shift;
 +            if (JS_IsObject(arg)) {
 +                get_prop_bool(ctx, arg, "held", a.down);
 +            }
-+            self->held_shift = a.down;
 +        } else {
-+            self->host->emit_log(self->manifest.id, "unknown action: " + name);
++            if (!self->faulted) self->host->emit_log(self->manifest.id, "unknown action: " + name);
 +            return JS_UNDEFINED;
++        }
++        // Re-check faulted after JS property reads so a getter timeout cannot record held state after cleanup.
++        if (self->faulted) return JS_UNDEFINED;
++        if (a.kind == Action::Kind::Press && press_idx >= 0) {
++            const uint32_t bit = 1u << unsigned(press_idx);
++            if (a.down) self->held_press_mask |= bit;
++            else self->held_press_mask &= ~bit;
++        } else if (a.kind == Action::Kind::Shift) {
++            self->held_shift = a.down;
 +        }
 +        self->host->enqueue_action(a);
 +        return JS_UNDEFINED;
@@ -1604,6 +1636,7 @@ index 0000000..26ed63e
 +        auto* self = self_of(ctx);
 +        if (argc < 1) return JS_UNDEFINED;
 +        std::string text = js_to_string(ctx, argv[0]);
++        if (self->faulted) return JS_UNDEFINED;
 +        if (!text.empty()) self->host->enqueue_notice(text);
 +        return JS_UNDEFINED;
 +    }
@@ -1726,17 +1759,26 @@ index 0000000..26ed63e
 +        return true;
 +    }
 +
-+    void dispatch_midi(const std::string& address, const MidiPacket& packet) {
-+        if (!ctx || faulted || on_midi.empty() || packet.size == 0) return;
++    bool dispatch_midi(const std::string& address, const MidiPacket& packet, uint64_t tick_deadline) {
++        if (!ctx || faulted || on_midi.empty() || packet.size == 0) {
++            midi_resume_idx = 0;
++            return true;
++        }
 +        auto it = input_to_role.find(address);
-+        if (it == input_to_role.end()) return;
++        if (it == input_to_role.end()) {
++            midi_resume_idx = 0;
++            return true;
++        }
 +        const std::string& role = it->second;
 +
 +        bool interested = false;
 +        for (const auto& l : on_midi) {
 +            if (l.role == role || l.role == "*") { interested = true; break; }
 +        }
-+        if (!interested) return;
++        if (!interested) {
++            midi_resume_idx = 0;
++            return true;
++        }
 +
 +        JSValue abuf = JS_NewArrayBufferCopy(ctx, packet.bytes.data(), packet.size);
 +        JSValueConst ta_argv[3] = {abuf, JS_NewInt32(ctx, 0), JS_NewInt32(ctx, int32_t(packet.size))};
@@ -1746,7 +1788,13 @@ index 0000000..26ed63e
 +
 +        // Snapshot listeners by index in case a callback registers another.
 +        const size_t count = on_midi.size();
-+        for (size_t i = 0; i < count && i < on_midi.size() && !faulted; ++i) {
++        bool completed = true;
++        for (size_t i = midi_resume_idx; i < count && i < on_midi.size() && !faulted; ++i) {
++            if (tick_deadline && monotonic_ms() >= tick_deadline) {
++                midi_resume_idx = i;
++                completed = false;
++                break;
++            }
 +            if (on_midi[i].role == role || on_midi[i].role == "*") {
 +                JSValue fn = JS_DupValue(ctx, on_midi[i].fn);
 +                JSValueConst args[2] = {u8, role_v};
@@ -1756,17 +1804,22 @@ index 0000000..26ed63e
 +        }
 +        JS_FreeValue(ctx, role_v);
 +        JS_FreeValue(ctx, u8);
-+        pump_jobs();
++        if (completed) {
++            midi_resume_idx = 0;
++            pump_jobs(tick_deadline);
++        }
++        return completed;
 +    }
 +
-+    void fire_timers(uint64_t now_ms) {
-+        if (!ctx || faulted || timers.empty()) return;
++    bool fire_timers(uint64_t now_ms, uint64_t tick_deadline) {
++        if (!ctx || faulted || timers.empty()) return true;
 +        std::vector<int> due_ids;
 +        for (const auto& t : timers) {
 +            if (now_ms >= t.next_ms) due_ids.push_back(t.id);
 +        }
 +        for (int id : due_ids) {
 +            if (faulted) break;
++            if (tick_deadline && monotonic_ms() >= tick_deadline) return false;
 +            JSValue fn = JS_UNDEFINED;
 +            for (auto& t : timers) {
 +                if (t.id == id && now_ms >= t.next_ms) {
@@ -1779,27 +1832,48 @@ index 0000000..26ed63e
 +            if (!JS_IsUndefined(fn)) {
 +                call_fn(fn, 0, nullptr, "setInterval");
 +                JS_FreeValue(ctx, fn);
-+                pump_jobs();
++                if (!pump_jobs(tick_deadline)) return false;
 +            }
 +        }
++        return true;
 +    }
 +
-+    void push_state(const HostState& state) {
-+        if (!ctx || faulted || on_state.empty()) return;
-+        if (state_sent && !state_differs(last_state, state)) return;
-+        last_state = state;
-+        state_sent = true;
++    bool push_state(const HostState& state, uint64_t tick_deadline) {
++        if (!ctx || faulted || on_state.empty()) {
++            state_pending = false;
++            state_resume_idx = 0;
++            return true;
++        }
++        if (!state_pending) {
++            if (state_sent && !state_differs(last_state, state)) return true;
++            pending_state = state;
++            state_pending = true;
++            state_resume_idx = 0;
++        }
 +
-+        JSValue obj = build_state_object(ctx, state);
++        JSValue obj = build_state_object(ctx, pending_state);
 +        const size_t count = on_state.size();
-+        for (size_t i = 0; i < count && i < on_state.size() && !faulted; ++i) {
++        bool completed = true;
++        for (size_t i = state_resume_idx; i < count && i < on_state.size() && !faulted; ++i) {
++            if (tick_deadline && monotonic_ms() >= tick_deadline) {
++                state_resume_idx = i;
++                completed = false;
++                break;
++            }
 +            JSValue fn = JS_DupValue(ctx, on_state[i]);
 +            JSValueConst args[1] = {obj};
 +            call_fn(fn, 1, args, "onState");
 +            JS_FreeValue(ctx, fn);
 +        }
 +        JS_FreeValue(ctx, obj);
-+        pump_jobs();
++        if (completed) {
++            last_state = pending_state;
++            state_sent = true;
++            state_pending = false;
++            state_resume_idx = 0;
++            pump_jobs(tick_deadline);
++        }
++        return completed;
 +    }
 +};
 +
@@ -1935,34 +2009,68 @@ index 0000000..26ed63e
 +    current_now_ms_ = now_ms;
 +    const uint64_t tick_deadline = monotonic_ms() + Instance::js_tick_budget_ms;
 +
-+    // 1. Drain inbound MIDI queue within per-tick wall-clock budget (leave remainder queued).
-+    for (;;) {
-+        if (monotonic_ms() >= tick_deadline) break;
++    // 0. Drain any pending JS microtasks left from a previous budgeted tick.
++    bool budget_ok = true;
++    for (auto& inst : instances_) {
++        if (!inst->pump_jobs(tick_deadline)) {
++            budget_ok = false;
++            break;
++        }
++    }
++
++    // 1. Drain inbound MIDI queue within shared wall-clock budget (peek front, pop only once all listeners ran).
++    while (budget_ok) {
++        if (monotonic_ms() >= tick_deadline) {
++            budget_ok = false;
++            break;
++        }
 +        InboundMidi msg;
 +        {
 +            std::lock_guard<std::mutex> lock(in_lock_);
 +            if (in_count_ == 0) break;
 +            msg = inbound_[in_head_];
-+            in_head_ = (in_head_ + 1) % max_inbound;
-+            --in_count_;
 +        }
 +        const std::string addr(msg.address);
-+        for (auto& inst : instances_) {
-+            inst->dispatch_midi(addr, msg.packet);
++        if (in_inst_resume_ >= instances_.size()) in_inst_resume_ = 0;
++        bool packet_done = true;
++        for (size_t i = in_inst_resume_; i < instances_.size(); ++i) {
++            if (!instances_[i]->dispatch_midi(addr, msg.packet, tick_deadline)) {
++                in_inst_resume_ = i;
++                packet_done = false;
++                budget_ok = false;
++                break;
++            }
++        }
++        if (packet_done) {
++            in_inst_resume_ = 0;
++            std::lock_guard<std::mutex> lock(in_lock_);
++            if (in_count_ > 0) {
++                in_head_ = (in_head_ + 1) % max_inbound;
++                --in_count_;
++            }
 +        }
 +    }
 +
-+    // 2. Fire due JS interval timers (within tick budget).
++    // 2. Fire due JS interval timers (within shared tick budget).
 +    for (auto& inst : instances_) {
-+        if (monotonic_ms() >= tick_deadline) break;
-+        inst->fire_timers(now_ms);
++        if (!budget_ok || monotonic_ms() >= tick_deadline) {
++            budget_ok = false;
++            break;
++        }
++        if (!inst->fire_timers(now_ms, tick_deadline)) {
++            budget_ok = false;
++            break;
++        }
 +    }
 +
-+    // 3. Push state diffs to onState listeners (within tick budget).
++    // 3. Push state diffs to onState listeners (within shared tick budget).
 +    if (state) {
 +        for (auto& inst : instances_) {
-+            if (monotonic_ms() >= tick_deadline) break;
-+            inst->push_state(*state);
++            if (!budget_ok || monotonic_ms() >= tick_deadline) break;
++            if (!inst->push_state(*state, tick_deadline)) {
++                budget_ok = false;
++                break;
++            }
 +        }
 +    }
 +
@@ -1983,6 +2091,7 @@ index 0000000..26ed63e
 +void ControllerHost::shutdown() {
 +    instances_.clear();
 +    routing_dirty_ = false;
++    in_inst_resume_ = 0;
 +    rebuild_routing_tables();
 +    std::lock_guard<std::mutex> lock(in_lock_);
 +    in_head_ = 0;
@@ -2124,11 +2233,12 @@ index 0000000..26ed63e
 +void ControllerHost::enqueue_action(const Action& action) {
 +    {
 +        std::lock_guard<std::mutex> lock(out_lock_);
-+        // Coalesce consecutive matching KnobTurn deltas into the tail entry.
++        // Coalesce consecutive matching same-direction KnobTurn deltas into the tail entry.
 +        if (action.kind == Action::Kind::KnobTurn && act_count_ > 0) {
 +            const size_t last = (act_head_ + act_count_ - 1) % max_actions;
 +            auto& prev = actions_[last];
-+            if (prev.kind == Action::Kind::KnobTurn && prev.index == action.index &&
++            const bool same_dir = (prev.delta > 0 && action.delta > 0) || (prev.delta < 0 && action.delta < 0);
++            if (same_dir && prev.kind == Action::Kind::KnobTurn && prev.index == action.index &&
 +                prev.fine == action.fine && std::strcmp(prev.layer, action.layer) == 0) {
 +                prev.delta += action.delta;
 +                return;
@@ -2199,10 +2309,10 @@ index 0000000..26ed63e
 +} // namespace melodee::controllers
 diff --git a/src/melodee/controllers/controller_host.h b/src/melodee/controllers/controller_host.h
 new file mode 100644
-index 0000000..924a893
+index 0000000..4270283
 --- /dev/null
 +++ b/src/melodee/controllers/controller_host.h
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,234 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 +#pragma once
@@ -2408,6 +2518,7 @@ index 0000000..924a893
 +    std::vector<PortInfo> last_ports_;
 +    bool ports_known_ = false;
 +    bool routing_dirty_ = false;
++    size_t in_inst_resume_ = 0;
 +    uint64_t current_now_ms_ = 0;
 +
 +    mutable std::mutex route_lock_;
@@ -2437,7 +2548,7 @@ index 0000000..924a893
 +
 +} // namespace melodee::controllers
 diff --git a/src/melodee/melodee_app.cpp b/src/melodee/melodee_app.cpp
-index aacc845..414ddb0 100644
+index aacc845..2a484c7 100644
 --- a/src/melodee/melodee_app.cpp
 +++ b/src/melodee/melodee_app.cpp
 @@ -78,7 +78,11 @@ void stop_stock_web_server() {
@@ -2505,15 +2616,17 @@ index aacc845..414ddb0 100644
      // POWER OFF on the Exit sheet, once the project is saved; if the MPC will not turn off, the stock app instead. A
      // device whose power key asks (Ableton Move) is answered yes, and turns itself off.
      if (shell.powering_off() && !power_off_asked) {
-@@ -1028,6 +1049,7 @@ void MelodeeApp::card_access(Hardware& hardware) {
+@@ -1027,7 +1048,9 @@ void MelodeeApp::card_access(Hardware& hardware) {
+         card_warmed.clear(); // and its folders read ahead again: the cache went with the mount
          card_looked_at = 0;
          library.rescan();
++        const unsigned gen_before = store.generation();
          store.rescan();
-+        shell.notify_card_returned();
++        shell.notify_card_returned(gen_before);
      }
      CardNote note = card_note;
      if (note == CardNote::None && !now.message.empty()) {
-@@ -1060,7 +1082,7 @@ std::string MelodeeApp::status() const {
+@@ -1060,7 +1083,7 @@ std::string MelodeeApp::status() const {
           // The Move layer (melodee/move/): the last job it did, and the table's jobs it does not do yet.
           + " melodee_move_job=" + move_layer.last_job() + " melodee_move_missing=" + std::to_string(move_layer.jobs_missing())
           + " melodee_move_missing_last=" + move_layer.last_missing() + " melodee_move_bank=" + std::to_string(move_layer.bank()) + " melodee_exit=" + (shell.exit_shown() ? "1" : "0") + " melodee_voice=" + std::string(melodee::device_voice().state ? melodee::device_voice().state() : "none") + "/" + std::to_string(melodee::device_voice().said ? melodee::device_voice().said() : 0u) + " melodee_move_now=" + std::to_string(move_now_seen.load()) + " melodee_move_direct=" + std::to_string(host.notes_handed()) + "/" + std::to_string(host.handed_matched())
@@ -2522,16 +2635,18 @@ index aacc845..414ddb0 100644
  }
  
  // Updates from the card (shell/update.h), using the base's drivers/sd_update.h and install/sd-update.sh.
-@@ -1252,6 +1274,7 @@ void MelodeeApp::web_service(Hardware& hardware) {
+@@ -1251,7 +1274,9 @@ void MelodeeApp::web_service(Hardware& hardware) {
+     if (web.take_note(note)) link.note(note);
      if (web.take_files_changed()) { // the page added or deleted something: the browser, projects and plug-ins look again
          library.rescan();
++        const unsigned gen_before = store.generation();
          store.rescan();
-+        shell.notify_card_returned();
++        shell.notify_card_returned(gen_before);
          plugins.card_changed();
      }
  }
 diff --git a/src/melodee/melodee_app.h b/src/melodee/melodee_app.h
-index e91a006..8a5ccf7 100644
+index e91a006..2a0a8e4 100644
 --- a/src/melodee/melodee_app.h
 +++ b/src/melodee/melodee_app.h
 @@ -3,6 +3,7 @@
@@ -2542,29 +2657,33 @@ index e91a006..8a5ccf7 100644
  #include "melodee/move/move_layer.h"
  #include "melodee/shell/screen_reader.h"
  #include "melodee/move_screens/screen.h"
-@@ -65,7 +66,14 @@ public:
+@@ -65,7 +66,17 @@ public:
      std::string command_names() const override { return "melodee-press, melodee-midi, melodee-update, melodee-print, melodee-freeze, melodee-unfreeze, melodee-autosample, melodee-usb-input, melodee-usb-host, melodee-console"; }
      std::string status() const override;
      bool claims_wheel_push() const override { return true; }
 -    bool finished() const override { return shell.leaving() || power_off_failed.load(); }
 +    bool finished() const override {
 +        if (!shell.leaving() && !power_off_failed.load()) return false;
++        // Wait for service() to run controllers.shutdown() (with a 100 ms safety fallback).
++        if (!controllers_stopped) {
++            if (!exit_requested_at) exit_requested_at = now_ms() ? now_ms() : 1;
++            return now_ms() - exit_requested_at >= 100;
++        }
 +        // Let the MIDI thread drain queued onDisconnect cleanup packets (up to 50 ms).
-+        if (controllers_stopped && controllers.has_pending_outbound() &&
-+            now_ms() - controllers_stopped_at < 50)
-+            return false;
++        if (controllers.has_pending_outbound() && now_ms() - controllers_stopped_at < 50) return false;
 +        return true;
 +    }
  
  private:
      uint32_t now_ms() const;
-@@ -78,6 +86,9 @@ private:
+@@ -78,6 +89,10 @@ private:
      melodee::Shell shell;
      melodee::console::Console console {shell}; // a game controller's NAV and LIVE (melodee/console/), on the shell
      melodee::move::MoveLayer move_layer {shell}; // Ableton Move's controls (melodee/move/), on the shell
 +    melodee::controllers::ControllerBridge controllers;
 +    bool controllers_stopped = false;
-+    uint32_t controllers_stopped_at = 0; // external USB MIDI controller plugins (Melodee/Controllers/)
++    uint32_t controllers_stopped_at = 0;
++    mutable uint32_t exit_requested_at = 0; // external USB MIDI controller plugins (Melodee/Controllers/)
      std::atomic<bool> console_home {false};    // the screen found a panel with room: the MIDI thread opens the home once
      bool console_homed = false;                // screen thread: asked already
      melodee::SampleLibrary library; // service thread: files on the card
@@ -2801,29 +2920,49 @@ index feed9dc..cdbbcac 100644
  std::array<Binding, 3> base_bindings(const Project& project, const UiState& ui, const Pattern& pattern);
  std::array<Binding, 3> shift_bindings(const Project& project, const UiState& ui, const Pattern& pattern);
 diff --git a/src/melodee/shell/context.cpp b/src/melodee/shell/context.cpp
-index 03bb309..de66e4e 100644
+index 03bb309..929dfe9 100644
 --- a/src/melodee/shell/context.cpp
 +++ b/src/melodee/shell/context.cpp
-@@ -1577,7 +1577,11 @@ void Context::change_setting(unsigned row, int way) {
+@@ -336,6 +336,8 @@ void Context::switch_to(const Project& next, const PatternBank& bank, const std:
+     ++heavy_serial;
+     auto keep = ui.pots;
+     auto settings = ui.settings; // Melodee's own: they belong to no project
++    const bool usb_port_user_set = ui.usb_port_user_set;
++    const uint32_t usb_role_rev = ui.usb_role_rev;
+     auto pads_down = ui.held_pads; // the hand on the pads stays where it is
+     // The browser's rows, cursor and drive: the library's folder in view, which a project does not change. The shell
+     // copies them in only when the listing changes, so a new UiState would show an empty folder until then.
+@@ -352,6 +354,8 @@ void Context::switch_to(const Project& next, const PatternBank& bank, const std:
+     ui.pots = keep;
+     ui.held_pads = pads_down;
+     ui.settings = settings;
++    ui.usb_port_user_set = usb_port_user_set;
++    ui.usb_role_rev = usb_role_rev;
+     ui.files_cursor = files_cursor; ui.files_count = files_count; ui.files_drive = files_drive;
+     ui.project_cursor = project_cursor; ui.project_rows = project_rows;
+     if (!path.empty()) project_list_opened = false; // it opens next on the project loaded (issue 178)
+@@ -1577,7 +1581,12 @@ void Context::change_setting(unsigned row, int way) {
      if (row == Settings::MuteKind) send_mute_kind();
      if (row == Settings::SliceFade) send_slice_fade();
      if (row == Settings::MetronomeSound) send_click(true); // heard as it is picked
 -    if (row == Settings::UsbPort) apply_usb_port();
 +    if (row == Settings::UsbPort) {
 +        ui.usb_port_user_set = true;
++        ++ui.usb_role_rev;
 +        if (ui.settings.usb_port == 0) ui.settings.usb_host_boot = false;
 +        apply_usb_port();
 +    }
      if (row == Settings::UsbDevOut || row == Settings::UsbDevLevel || row == Settings::UsbDevGain) ui.settings.keep_usb_device();
      if (store) store->save_settings(ui.settings.text());
  }
-@@ -1629,7 +1633,11 @@ void Context::set_setting(unsigned row, unsigned value) {
+@@ -1629,7 +1638,12 @@ void Context::set_setting(unsigned row, unsigned value) {
      if (row == Settings::MuteKind) send_mute_kind();
      if (row == Settings::SliceFade) send_slice_fade();
      if (row == Settings::MetronomeSound) send_click(true); // heard as it is picked
 -    if (row == Settings::UsbPort) apply_usb_port();
 +    if (row == Settings::UsbPort) {
 +        ui.usb_port_user_set = true;
++        ++ui.usb_role_rev;
 +        if (ui.settings.usb_port == 0) ui.settings.usb_host_boot = false;
 +        apply_usb_port();
 +    }
@@ -2831,36 +2970,46 @@ index 03bb309..de66e4e 100644
      settings_save_at = std::max<uint32_t>(now, 1) + 1000; // pots move in many steps: the card gets the last
  }
 diff --git a/src/melodee/shell/lights.cpp b/src/melodee/shell/lights.cpp
-index e1670f0..3845d21 100644
+index e1670f0..9fc101c 100644
 --- a/src/melodee/shell/lights.cpp
 +++ b/src/melodee/shell/lights.cpp
-@@ -392,15 +392,25 @@ void Shell::lights(SurfaceLights& lights, uint32_t now) {
+@@ -392,15 +392,31 @@ void Shell::lights(SurfaceLights& lights, uint32_t now) {
          context_.user_sounds = std::move(v.sounds);
      }
      ui_.user_sound_count = uint16_t(context_.user_sound_count(project_->tracks[ui_.track].engine));
 -    // Melodee's settings, once the card's file has been read.
 -    if (store_ && !settings_loaded && store_->generation() != settings_seen) {
-+    // Melodee's settings, once the card's file has been read (and once after SD card share returns).
-+    if (store_ && (!settings_loaded || card_returned_sync_.load(std::memory_order_relaxed)) &&
-+        store_->generation() != settings_seen) {
-         settings_seen = store_->generation();
-         ProjectStore::View v;
-         store_->view(v);
-         if (v.settings_read) {
+-        settings_seen = store_->generation();
+-        ProjectStore::View v;
+-        store_->view(v);
+-        if (v.settings_read) {
 -            ui_.settings.read(v.settings); settings_loaded = true; context_.send_click(); context_.send_repeat_velocity(); context_.send_mute_kind(); context_.send_slice_fade();
 -            main_volume_from_settings();
 -            if (ui_.settings.usage_log) context_.usage.start(now, (long long)std::time(nullptr), melodee_version(), ui_.settings.full_features);
-+            if (!settings_loaded) {
-+                ui_.settings.read(v.settings); settings_loaded = true; context_.send_click(); context_.send_repeat_velocity(); context_.send_mute_kind(); context_.send_slice_fade();
-+                main_volume_from_settings();
-+                apply_usb_host_boot();
-+                if (ui_.settings.usage_log) context_.usage.start(now, (long long)std::time(nullptr), melodee_version(), ui_.settings.full_features);
-+            } else {
-+                card_returned_sync_.store(false, std::memory_order_relaxed);
-+                // Keep external SD edits to usb_host_boot in sync without re-triggering host mode this session.
-+                Settings disk;
-+                disk.read(v.settings);
-+                ui_.settings.usb_host_boot = disk.usb_host_boot;
++    // Melodee's settings, once the card's file has been read (and once after SD card share returns).
++    if (store_ && (!settings_loaded || card_returned_sync_) && store_->generation() != settings_seen) {
++        const unsigned gen = store_->generation();
++        if (settings_loaded && gen <= card_returned_after_gen_) {
++            settings_seen = gen;
++        } else {
++            settings_seen = gen;
++            ProjectStore::View v;
++            store_->view(v);
++            if (v.settings_read) {
++                if (!settings_loaded) {
++                    ui_.settings.read(v.settings); settings_loaded = true; context_.send_click(); context_.send_repeat_velocity(); context_.send_mute_kind(); context_.send_slice_fade();
++                    main_volume_from_settings();
++                    apply_usb_host_boot();
++                    if (ui_.settings.usage_log) context_.usage.start(now, (long long)std::time(nullptr), melodee_version(), ui_.settings.full_features);
++                } else {
++                    card_returned_sync_ = false;
++                    // Keep external SD edits to usb_host_boot in sync unless the user changed USB role since return.
++                    if (ui_.usb_role_rev == card_returned_usb_rev_) {
++                        Settings disk;
++                        disk.read(v.settings);
++                        ui_.settings.usb_host_boot = disk.usb_host_boot;
++                    }
++                }
 +            }
          }
      }
@@ -3109,10 +3258,10 @@ index c9b8d1e..4bead9e 100644
  
  void Shell::main_volume_to(uint8_t value, uint32_t now) {
 diff --git a/src/melodee/shell/shell.h b/src/melodee/shell/shell.h
-index 461a796..37d979f 100644
+index 461a796..21df020 100644
 --- a/src/melodee/shell/shell.h
 +++ b/src/melodee/shell/shell.h
-@@ -85,6 +85,11 @@ public:
+@@ -85,6 +85,16 @@ public:
      Binding console_knob(unsigned n, bool& on);
      bool console_knob_turn(unsigned n, int steps, bool fine, uint32_t now_ms);
      // MIDI thread (parity phase 9, shell/midi_io.cpp): MIDI in from an external port, its loss, and the timed output.
@@ -3120,22 +3269,29 @@ index 461a796..37d979f 100644
 +        std::lock_guard<std::mutex> guard(lock);
 +        midi_io.set_controller_filter(std::move(fn));
 +    }
-+    void notify_card_returned() { card_returned_sync_.store(true, std::memory_order_relaxed); }
++    void notify_card_returned(unsigned after_gen) {
++        std::lock_guard<std::mutex> guard(lock);
++        card_returned_after_gen_ = after_gen;
++        card_returned_usb_rev_ = ui_.usb_role_rev;
++        card_returned_sync_ = true;
++    }
      void midi(const MidiPortInfo& port, const MidiPacket& packet, uint32_t now_ms);
      void midi_lost();
      void midi_output(MidiOutput& out, MidiIo::Clock::time_point now, uint32_t now_ms);
-@@ -294,6 +299,9 @@ private:
+@@ -294,6 +304,11 @@ private:
      MidiIo midi_io;
      unsigned store_seen = ~0u, settings_seen = ~0u, sounds_seen = ~0u;
      bool settings_loaded = false;
 +    bool usb_host_boot_applied = false;
-+    std::atomic<bool> card_returned_sync_ {false};
++    bool card_returned_sync_ = false;
++    unsigned card_returned_after_gen_ = 0;
++    uint32_t card_returned_usb_rev_ = 0;
 +    void apply_usb_host_boot();
      bool open_seq_ = false; // the project just loaded was saved in SEQ (issue 201)
      int leave_after_save = -1; // the save (its number, Context::save_state(); 0 none) to wait for before leaving; -1 not leaving
      bool off_after_save = false; // and then turn the MPC off instead of starting the stock app
 diff --git a/src/melodee/shell/ui_state.h b/src/melodee/shell/ui_state.h
-index caf7bd6..d14e1dc 100644
+index caf7bd6..0329d06 100644
 --- a/src/melodee/shell/ui_state.h
 +++ b/src/melodee/shell/ui_state.h
 @@ -766,6 +766,15 @@ struct UiState {
@@ -3154,22 +3310,23 @@ index caf7bd6..d14e1dc 100644
      // Record's input rows for a device's wheel (shell/input_rows.h): the row in hand (source, gain, monitor, start,
      // length), and whether the wheel turns its value (gain and start, after a push) instead of moving.
      uint8_t record_row = 0;
-@@ -877,6 +886,9 @@ struct UiState {
+@@ -877,6 +886,10 @@ struct UiState {
      // (SHIFT -) beside it (Context::undo_notice); Erased adds the bin glyph. notice() sets None.
      enum class NoticeUndo : uint8_t { None, Erased, Changed };
      NoticeUndo notice_undo = NoticeUndo::None;
 +    // Set when the user explicitly toggles Settings > SYSTEM > USB host in this session,
 +    // so a delayed card load of usb_host_boot=1 does not override their choice.
 +    bool usb_port_user_set = false;
++    uint32_t usb_role_rev = 0;
  };
  // What the three pots turn changed under them (a new page of values): each picks its value up again.
  inline void release_pots(UiState& ui) { for (auto& pot : ui.pots) release(pot); }
 diff --git a/tests/controllers.cpp b/tests/controllers.cpp
 new file mode 100644
-index 0000000..dff54c9
+index 0000000..fedd210
 --- /dev/null
 +++ b/tests/controllers.cpp
-@@ -0,0 +1,804 @@
+@@ -0,0 +1,868 @@
 +// SPDX-License-Identifier: AGPL-3.0-only
 +// Copyright (C) 2026 Kerem Kilic (Ellic Studio)
 +// Host unit tests for src/melodee/controllers/controller_host.{h,cpp} (QuickJS 2025-04-26),
@@ -3851,6 +4008,70 @@ index 0000000..dff54c9
 +        });
 +        check(overflow_acts.size() == 256 && release_survived,
 +              "down=false release edge survived action ring overflow");
++    }
++
++    // 5. Unknown press control rejection, direction-preserving KnobTurn coalescing,
++    //    and getter-timeout fault preventing stuck held controls
++    {
++        const auto dir = tmp_root / "safety_press_and_dir";
++        const auto drv = dir / "press-dir";
++        write_text(drv / "controller.json", R"({
++            "api_version": 1,
++            "id": "press-dir",
++            "name": "Press & Dir",
++            "entry": "driver.js",
++            "ports": { "ctrl": { "match": ["PressDir"] } },
++            "consume_ports": ["ctrl"]
++        })");
++        write_text(drv / "driver.js", R"(
++            host.onMidi("ctrl", function(bytes) {
++                if (bytes[0] === 0xB0 && bytes[1] === 0x01) {
++                    host.action("press", { control: "bogus_unknown", down: true });
++                } else if (bytes[0] === 0xB0 && bytes[1] === 0x02) {
++                    host.action("knob_turn", { index: 1, delta: 1, fine: false, layer: "page" });
++                    host.action("knob_turn", { index: 1, delta: 2, fine: false, layer: "page" });
++                    host.action("knob_turn", { index: 1, delta: -1, fine: false, layer: "page" });
++                } else if (bytes[0] === 0xB0 && bytes[1] === 0x03) {
++                    var evil = {
++                        control: "play",
++                        get down() { while (true) {} }
++                    };
++                    host.action("press", evil);
++                }
++            });
++        )");
++
++        ControllerHost host;
++        std::vector<std::string> logs;
++        host.set_log_sink([&](const std::string&, const std::string& msg) { logs.push_back(msg); });
++        host.set_controllers_dir(dir.string());
++        std::vector<PortInfo> ports = {{"hw:8,1,0", "PressDir", "PressDir CTRL", "usb", true, true, false}};
++        host.update_ports(ports, 100);
++        check(host.active_count() == 1, "press-dir driver attached");
++
++        // Unknown control rejected cleanly without enqueuing or retaining held state
++        host.on_midi("hw:8,1,0", make_packet({0xB0, 0x01, 0x01}));
++        host.tick(110);
++        check(drain_actions(host).empty(), "unknown press control rejected cleanly");
++        check(!logs.empty() && logs.back().find("unknown press control") != std::string::npos,
++              "unknown press control logged");
++
++        // Same-direction KnobTurn (+1 + +2 -> +3) coalesces, opposite direction (-1) stays separate
++        host.on_midi("hw:8,1,0", make_packet({0xB0, 0x02, 0x01}));
++        host.tick(120);
++        auto dir_acts = drain_actions(host);
++        check(dir_acts.size() == 2 &&
++                  dir_acts[0].kind == Action::Kind::KnobTurn && dir_acts[0].delta == 3 &&
++                  dir_acts[1].kind == Action::Kind::KnobTurn && dir_acts[1].delta == -1,
++              "same-direction KnobTurn coalesced while opposite direction preserved");
++
++        // Getter timeout on `down` must fault without enqueuing or leaving `play` held
++        host.on_midi("hw:8,1,0", make_packet({0xB0, 0x03, 0x01}));
++        host.tick(130);
++        check(host.active_count() == 0, "getter timeout faulted driver");
++        check(drain_actions(host).empty(), "getter timeout did not enqueue or retain stuck press");
++        host.update_ports({}, 140);
++        check(drain_actions(host).empty(), "teardown after getter timeout emits no spurious release");
 +    }
 +
 +    // 3. Listener & timer caps + clearInterval reuse + re-entrant onConnect
